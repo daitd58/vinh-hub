@@ -206,6 +206,77 @@ func TestManager_RecordReaction(t *testing.T) {
 	}
 }
 
+func TestManager_RecordReaction_MultipleSlots(t *testing.T) {
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:   true,
+		ChannelID: "sport-chan",
+		RoleID:    "1840693979155271680",
+		RoleName:  "Vinh-CL",
+		StatePath: filepath.Join(t.TempDir(), "badminton.json"),
+	}, sender)
+
+	// 1. First reaction :cong1: with count = 1
+	mgr.RecordReaction("sport-chan", "m1", "u1", "dai.trinhduc", ":cong1:", false, 1)
+	p, ok := mgr.state.GoingParticipants["u1"]
+	if !ok || p.Slots != 1 {
+		t.Fatalf("expected 1 slot on first reaction, got %+v", p)
+	}
+
+	// 2. Second reaction :cong1: with incremental event (count = 1)
+	mgr.RecordReaction("sport-chan", "m1", "u1", "dai.trinhduc", ":cong1:", false, 1)
+	p, ok = mgr.state.GoingParticipants["u1"]
+	if !ok || p.Slots != 2 {
+		t.Fatalf("expected 2 slots after second :cong1: reaction, got %+v", p)
+	}
+
+	// Verify SummarizeMessages output format
+	summary := mgr.SummarizeMessages(context.Background(), nil)
+	if summary.TotalSlots != 2 {
+		t.Errorf("expected TotalSlots = 2, got %d", summary.TotalSlots)
+	}
+	if len(summary.Going) != 1 || !strings.Contains(summary.Going[0], "dai.trinhduc (2 slot)") {
+		t.Errorf("expected 'dai.trinhduc (2 slot)', got %v", summary.Going)
+	}
+
+	// Add second participant with 1 slot
+	mgr.RecordReaction("sport-chan", "m1", "u2", "nam.nguyen", ":cong1:", false, 1)
+
+	// 3. Test bill splitting with multiple slots: total 3 slots (2 for u1, 1 for u2)
+	mgr.state.Confirmed = true
+	mgr.state.MatchDate = time.Now().Format("02/01/2006")
+	bill, breakdown, err := mgr.CreateSplitBill("300k")
+	if err != nil {
+		t.Fatalf("CreateSplitBill failed: %v", err)
+	}
+	if bill.TotalSlots != 3 {
+		t.Errorf("expected bill total slots = 3, got %d", bill.TotalSlots)
+	}
+	if breakdown.TotalFee != 300000 {
+		t.Errorf("expected total fee 300,000, got %d", breakdown.TotalFee)
+	}
+	if bill.SlotPrice != 100000 {
+		t.Errorf("expected slot price 100,000, got %d", bill.SlotPrice)
+	}
+	itemU1 := bill.Items["u1"]
+	if itemU1 == nil || itemU1.Slots != 2 || itemU1.Amount != 200000 {
+		t.Errorf("expected u1 to have 2 slots and amount 200,000, got %+v", itemU1)
+	}
+	itemU2 := bill.Items["u2"]
+	if itemU2 == nil || itemU2.Slots != 1 || itemU2.Amount != 100000 {
+		t.Errorf("expected u2 to have 1 slot and amount 100,000, got %+v", itemU2)
+	}
+
+	// 4. In Mezon, removing a reaction clears/resets the entire counter for that user
+	mgr.RecordReaction("sport-chan", "m1", "u1", "dai.trinhduc", ":cong1:", true, 0)
+	if _, exists := mgr.state.GoingParticipants["u1"]; exists {
+		t.Errorf("expected u1 to be completely removed from GoingParticipants after remove")
+	}
+	if _, exists := mgr.state.ReactionsGoing["u1"]; exists {
+		t.Errorf("expected u1 to be completely removed from ReactionsGoing after remove")
+	}
+}
+
 func TestManager_TriggerReminder(t *testing.T) {
 	sender := &mockSender{}
 	stateFile := t.TempDir() + "/badminton.json"

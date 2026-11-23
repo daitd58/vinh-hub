@@ -464,6 +464,7 @@ func (b *Bot) handleMessageReaction(ev *api.MessageReaction) {
 		}
 	}
 
+	b.logger().Info("handling sport attendance reaction", "user", senderName, "sender_id", senderID, "emoji", emojiVal, "is_remove", ev.Action, "count", ev.Count, "msg_id", msgID)
 	sportMgr.RecordReaction(chanID, msgID, senderID, senderName, emojiVal, ev.Action, int(ev.Count))
 }
 

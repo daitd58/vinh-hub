@@ -441,11 +441,7 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 		displayName = rawUsername
 	}
 
-	slots := count
-	if slots <= 0 {
-		slots = 1
-	}
-
+	slots := 0
 	if isRemove {
 		if isGoing {
 			delete(m.state.ReactionsGoing, userID)
@@ -456,13 +452,33 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 		}
 	} else {
 		if isGoing {
-			m.state.ReactionsGoing[userID] = displayName
-			m.state.GoingParticipants[userID] = Participant{
-				UserID:      userID,
-				Username:    displayName,
-				DisplayName: displayName,
-				Slots:       slots,
+			existing, exists := m.state.GoingParticipants[userID]
+			if exists {
+				if count > existing.Slots {
+					slots = count
+				} else if count <= 1 {
+					slots = existing.Slots + 1
+				} else {
+					slots = existing.Slots
+				}
+				existing.DisplayName = displayName
+				existing.Username = displayName
+				existing.Slots = slots
+				m.state.GoingParticipants[userID] = existing
+			} else {
+				if count > 1 {
+					slots = count
+				} else {
+					slots = 1
+				}
+				m.state.GoingParticipants[userID] = Participant{
+					UserID:      userID,
+					Username:    displayName,
+					DisplayName: displayName,
+					Slots:       slots,
+				}
 			}
+			m.state.ReactionsGoing[userID] = displayName
 			delete(m.state.ReactionsNotGoing, userID)
 		} else if isNotGoing {
 			m.state.ReactionsNotGoing[userID] = displayName
