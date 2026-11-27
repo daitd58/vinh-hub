@@ -21,16 +21,6 @@ import (
 	mezon "github.com/quangledang23/mezon-sdk-go"
 )
 
-// MessageRecord stores a chat message captured from the sport channel.
-type MessageRecord struct {
-	ID          string    `json:"id"`
-	UserID      string    `json:"user_id"`
-	Username    string    `json:"username"`
-	DisplayName string    `json:"display_name,omitempty"`
-	Content     string    `json:"content"`
-	Timestamp   time.Time `json:"timestamp"`
-}
-
 // Participant represents a confirmed match participant with their slots count.
 type Participant struct {
 	UserID      string `json:"user_id"`
@@ -111,7 +101,6 @@ type AttendanceState struct {
 	CourtBooked                string                 `json:"court_booked,omitempty"`
 	LastDiemDanh               string                 `json:"last_diemdanh"`       // e.g. "2026-11-16_09"
 	LastReminder               string                 `json:"last_reminder"`       // e.g. "2026-11-17_17"
-	Messages                   []MessageRecord        `json:"messages"`
 	ReactionsGoing             map[string]string      `json:"reactions_going"`     // userID -> username (:cong1:)
 	ReactionsNotGoing          map[string]string      `json:"reactions_not_going"` // userID -> username (:tru1:)
 	GoingParticipants          map[string]Participant `json:"going_participants,omitempty"`
@@ -320,15 +309,6 @@ func (m *Manager) loadState() {
 			}
 
 			// Retroactive sanitization of historical and cached state
-			var cleanMsgs []MessageRecord
-			for _, msg := range s.Messages {
-				c := strings.TrimSpace(msg.Content)
-				if !strings.HasPrefix(c, "*") && !strings.HasPrefix(c, "!") && !strings.HasPrefix(c, "/") {
-					cleanMsgs = append(cleanMsgs, msg)
-				}
-			}
-			s.Messages = cleanMsgs
-
 			if s.Confirmed && s.CourtBooked == "" && s.MatchDate == "18/11/2026" {
 				s.CourtBooked = "Sân KT1 (đối diện Bệnh viện Mắt Sài Gòn)"
 				if s.MatchTime == "" || s.MatchTime == "19:00" {
@@ -381,7 +361,7 @@ func (m *Manager) loadState() {
 
 			m.state = s
 			m.log.Info("loaded badminton attendance state",
-				"session", s.SessionID, "messages", len(s.Messages),
+				"session", s.SessionID,
 				"reactions_going", len(s.ReactionsGoing), "reactions_not_going", len(s.ReactionsNotGoing),
 				"participants", len(s.GoingParticipants), "matches_history", len(s.MatchHistory),
 				"bills_history", len(s.BillHistory), "next_bill_number", s.NextBillNumber)
@@ -389,7 +369,6 @@ func (m *Manager) loadState() {
 		}
 	}
 	m.state = AttendanceState{
-		Messages:          make([]MessageRecord, 0),
 		ReactionsGoing:    make(map[string]string),
 		ReactionsNotGoing: make(map[string]string),
 		GoingParticipants: make(map[string]Participant),
@@ -557,52 +536,14 @@ func (m *Manager) recordReactionOnPreviousLocked(userID, displayName string, isG
 	return slots
 }
 
-// RecordMessage stores incoming channel messages for the current attendance session.
+// RecordMessage registers user clan nicknames from incoming sport channel messages (chat history is not persisted).
 func (m *Manager) RecordMessage(channelID, msgID, userID, username, content string, clanNicks ...string) {
 	if channelID != m.cfg.ChannelID {
 		return
 	}
-	content = strings.TrimSpace(content)
-	if content == "" {
-		return
+	if len(clanNicks) > 0 && clanNicks[0] != "" {
+		m.RegisterUser(userID, username, clanNicks[0], "")
 	}
-
-	clanNick := ""
-	if len(clanNicks) > 0 {
-		clanNick = clanNicks[0]
-	}
-	if clanNick != "" {
-		m.RegisterUser(userID, username, clanNick, "")
-	}
-
-	// Do not record bot command invocations (*confirm, *summary, *bxh, etc.) into chat history.
-	if strings.HasPrefix(content, "*") || strings.HasPrefix(content, "!") || strings.HasPrefix(content, "/") {
-		return
-	}
-
-	displayName := m.ResolveDisplayName(userID, username)
-	if displayName == "" {
-		displayName = username
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec := MessageRecord{
-		ID:          msgID,
-		UserID:      userID,
-		Username:    displayName,
-		DisplayName: displayName,
-		Content:     content,
-		Timestamp:   time.Now(),
-	}
-
-	m.state.Messages = append(m.state.Messages, rec)
-	// Keep up to 300 recent messages
-	if len(m.state.Messages) > 300 {
-		m.state.Messages = m.state.Messages[len(m.state.Messages)-300:]
-	}
-	m.saveStateLocked()
 }
 
 // Run starts the periodic scheduler ticker.
@@ -658,7 +599,6 @@ func (m *Manager) tick(ctx context.Context, now time.Time) {
 	confirmed := m.state.Confirmed
 	matchDateStr := m.state.MatchDate
 	mTime := m.state.MatchTime
-	msgs := append([]MessageRecord(nil), m.state.Messages...)
 	m.mu.Unlock()
 
 	todayStr := now.Format("02/01/2006")
@@ -676,10 +616,6 @@ func (m *Manager) tick(ctx context.Context, now time.Time) {
 				foundTime = true
 				matchTimeStr = mTime
 			}
-		}
-
-		if !foundTime {
-			matchHour, matchMin, foundTime, matchTimeStr = ExtractMatchTime(msgs, isSat)
 		}
 
 		remindHour := matchHour - 1
@@ -739,67 +675,6 @@ func (m *Manager) tick(ctx context.Context, now time.Time) {
 			}
 		}
 	}
-}
-
-// ExtractMatchTime parses messages to determine the confirmed booking time.
-// On Tuesdays/Thursdays, typical booking time is 19:00 or 19:30 (with a ~30m variance).
-// On Saturdays, typical booking time is 14:00 (e.g. "2-4", "2-3", "13h30", "14h").
-func ExtractMatchTime(messages []MessageRecord, isSaturday bool) (hour int, min int, found bool, formatted string) {
-	reColon := regexp.MustCompile(`(?i)\b(1[2-9]|2[0-2]):([0-5][0-9])\b`)
-	reHM := regexp.MustCompile(`(?i)\b(1[2-9]|2[0-2])h([0-5][0-9])\b`)
-	reH := regexp.MustCompile(`(?i)\b(1[2-9]|2[0-2])h\b`)
-	reEveningHM := regexp.MustCompile(`(?i)\b(6|7|8)h([0-5][0-9])\b`)
-	reEveningH := regexp.MustCompile(`(?i)\b(6|7|8)h\b`)
-	reSatRange := regexp.MustCompile(`(?i)\b(1|2|3)\s*[-h]\s*(3|4|5)\b`)
-
-	// Scan messages from newest to oldest for the latest booking confirmation
-	for i := len(messages) - 1; i >= 0; i-- {
-		c := strings.ToLower(messages[i].Content)
-
-		// 1. Exact HH:MM (e.g. 19:30, 19:00, 18:30)
-		if m := reColon.FindStringSubmatch(c); len(m) == 3 {
-			h, _ := strconv.Atoi(m[1])
-			mn, _ := strconv.Atoi(m[2])
-			return h, mn, true, fmt.Sprintf("%02d:%02d", h, mn)
-		}
-
-		// 2. Exact HHhMM (e.g. 19h30, 18h30)
-		if m := reHM.FindStringSubmatch(c); len(m) == 3 {
-			h, _ := strconv.Atoi(m[1])
-			mn, _ := strconv.Atoi(m[2])
-			return h, mn, true, fmt.Sprintf("%02d:%02d", h, mn)
-		}
-
-		// 3. Exact HHh (e.g. 19h, 18h)
-		if m := reH.FindStringSubmatch(c); len(m) == 2 {
-			h, _ := strconv.Atoi(m[1])
-			return h, 0, true, fmt.Sprintf("%02d:00", h)
-		}
-
-		// 4. Evening shorthand like 7h30 -> 19:30, 7h -> 19:00
-		if m := reEveningHM.FindStringSubmatch(c); len(m) == 3 {
-			h, _ := strconv.Atoi(m[1])
-			mn, _ := strconv.Atoi(m[2])
-			return h + 12, mn, true, fmt.Sprintf("%02d:%02d", h+12, mn)
-		}
-		if m := reEveningH.FindStringSubmatch(c); len(m) == 2 {
-			h, _ := strconv.Atoi(m[1])
-			return h + 12, 0, true, fmt.Sprintf("%02d:00", h+12)
-		}
-
-		// 5. Saturday shorthand like "2-4", "2h-4h" -> 14:00
-		if isSaturday {
-			if m := reSatRange.FindStringSubmatch(c); len(m) >= 2 {
-				h, _ := strconv.Atoi(m[1])
-				return h + 12, 0, true, fmt.Sprintf("%02d:00", h+12)
-			}
-		}
-	}
-
-	if isSaturday {
-		return 14, 0, false, "14:00"
-	}
-	return 19, 0, false, "19:00 - 19:30"
 }
 
 func parseHourMin(s string) (hour int, min int, ok bool) {
@@ -1115,8 +990,7 @@ func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, ma
 	m.state.ConfirmedBy = ""
 	m.state.ConfirmedAt = nil
 	m.state.DiemDanhMessageID = ""
-	// Clear current session messages and reactions to start fresh attendance collection
-	m.state.Messages = make([]MessageRecord, 0)
+	// Clear current session reactions to start fresh attendance collection
 	m.state.ReactionsGoing = make(map[string]string)
 	m.state.ReactionsNotGoing = make(map[string]string)
 	m.state.GoingParticipants = make(map[string]Participant)
@@ -1301,13 +1175,11 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string) (str
 	return msg, err
 }
 
-// TriggerReminder compiles summary of attendance messages and sends a 1-hour pre-match reminder.
+// TriggerReminder compiles summary of attendance and sends a 1-hour pre-match reminder.
 func (m *Manager) TriggerReminder(ctx context.Context, now time.Time) error {
 	m.mu.Lock()
 	confirmed := m.state.Confirmed
 	mTime := m.state.MatchTime
-	messages := append([]MessageRecord(nil), m.state.Messages...)
-	isSat := now.Weekday() == time.Saturday
 	m.mu.Unlock()
 
 	var detectedTime string
@@ -1315,8 +1187,6 @@ func (m *Manager) TriggerReminder(ctx context.Context, now time.Time) error {
 	if confirmed && mTime != "" {
 		detectedTime = mTime
 		foundTime = true
-	} else {
-		_, _, foundTime, detectedTime = ExtractMatchTime(messages, isSat)
 	}
 
 	return m.TriggerReminderWithTime(ctx, now, detectedTime, foundTime)
@@ -1325,7 +1195,6 @@ func (m *Manager) TriggerReminder(ctx context.Context, now time.Time) error {
 // TriggerReminderWithTime sends the reminder using the detected match time.
 func (m *Manager) TriggerReminderWithTime(ctx context.Context, now time.Time, matchTimeStr string, isExplicitTime bool) error {
 	m.mu.Lock()
-	messages := append([]MessageRecord(nil), m.state.Messages...)
 	matchDay := m.state.MatchDay
 	matchDate := m.state.MatchDate
 	courtBooked := m.state.CourtBooked
@@ -1336,7 +1205,7 @@ func (m *Manager) TriggerReminderWithTime(ctx context.Context, now time.Time, ma
 		matchDate = now.Format("02/01/2006")
 	}
 
-	summary := m.SummarizeMessages(ctx, messages)
+	summary := m.SummarizeMessages(ctx)
 	tag := "@" + m.cfg.RoleName
 
 	var sb strings.Builder
@@ -1391,8 +1260,8 @@ func (m *Manager) TriggerReminderWithTime(ctx context.Context, now time.Time, ma
 	return err
 }
 
-// SummarizeMessages gathers attendance strictly from reactions, and extracts court info from messages via AI or NLP.
-func (m *Manager) SummarizeMessages(ctx context.Context, messages []MessageRecord) SummaryResult {
+// SummarizeMessages gathers attendance strictly from reactions and confirmed court info.
+func (m *Manager) SummarizeMessages(ctx context.Context) SummaryResult {
 	m.mu.Lock()
 	var going []string
 	totalSlots := 0
@@ -1451,7 +1320,7 @@ func (m *Manager) SummarizeMessages(ctx context.Context, messages []MessageRecor
 	sort.Strings(notGoing)
 
 	// If match has already been confirmed by admin, attendance is strictly from reactions
-	// and court is already locked in. DO NOT call LLM to save tokens and avoid overrides.
+	// and court is already locked in.
 	if isConfirmed {
 		court := confirmedCourt
 		if court == "" {
@@ -1465,16 +1334,7 @@ func (m *Manager) SummarizeMessages(ctx context.Context, messages []MessageRecor
 		}
 	}
 
-	// 2. Court info: only local (no LLM calls)
-	courtInfo := ""
-	var notes []string
-
-	if len(messages) > 0 {
-		nlpRes := m.ParseMessagesNLP(messages)
-		courtInfo = nlpRes.CourtInfo
-		notes = nlpRes.Notes
-	}
-
+	courtInfo := confirmedCourt
 	if courtInfo == "" {
 		courtInfo = "Chưa có thông tin sân"
 	}
@@ -1484,334 +1344,7 @@ func (m *Manager) SummarizeMessages(ctx context.Context, messages []MessageRecor
 		TotalSlots: totalSlots,
 		NotGoing:   notGoing,
 		CourtInfo:  courtInfo,
-		Notes:      notes,
-		RawAI:      courtInfo,
 	}
-}
-
-// ParseMessagesNLP extracts attendance, absences, and court info using Vietnamese badminton patterns.
-func (m *Manager) ParseMessagesNLP(messages []MessageRecord) SummaryResult {
-	resolver := m.ResolveDisplayName
-	return parseMessagesNLPInternal(messages, resolver)
-}
-
-// ParseMessagesNLP is also provided as a standalone function for backwards compatibility with tests.
-func ParseMessagesNLP(messages []MessageRecord) SummaryResult {
-	return parseMessagesNLPInternal(messages, nil)
-}
-
-func parseMessagesNLPInternal(messages []MessageRecord, resolver func(userID, username string) string) SummaryResult {
-	goingMap := make(map[string]bool)
-	notGoingMap := make(map[string]bool)
-	var courtMentions []string
-	var notes []string
-
-	reGoing := regexp.MustCompile(`(?i)(\+1|1 slot|di nha|đi nha|di luon|đi luôn|co mat|có mặt|em di|em đi|minh di|mình đi|chieu danh|chiều đánh|ra san|ra sân|quật|chien|chiến|giao lưu|tham gia)`)
-	reNotGoing := regexp.MustCompile(`(?i)(xin off|off|bận|ban|nghi nha|nghỉ nha|ko di|không đi|k đi|ko dc|không được|k dc|k tham gia|huy|hủy|chịu nha)`)
-	reCourt := regexp.MustCompile(`(?i)(sân\s+\d+|san\s+\d+|sân\s+[a-zA-Z0-9\s]+|Minh Hải|minh hai|đặt sân|chưa có sân|k có sân|không có sân|full sân|hết sân)`)
-
-	for _, msg := range messages {
-		name := ""
-		if resolver != nil {
-			name = resolver(msg.UserID, msg.Username)
-		}
-		if name == "" {
-			name = msg.DisplayName
-		}
-		if name == "" {
-			name = msg.Username
-		}
-		if name == "" {
-			name = msg.UserID
-		}
-		c := strings.ToLower(msg.Content)
-
-		// Court information detection
-		if courtMatches := reCourt.FindAllString(msg.Content, -1); len(courtMatches) > 0 {
-			courtMentions = append(courtMentions, msg.Content)
-		}
-
-		// Not going check
-		if reNotGoing.MatchString(c) {
-			delete(goingMap, name)
-			notGoingMap[name] = true
-			continue
-		}
-
-		// Going check
-		if reGoing.MatchString(c) {
-			delete(notGoingMap, name)
-			goingMap[name] = true
-			continue
-		}
-	}
-
-	var going []string
-	for u := range goingMap {
-		going = append(going, u)
-	}
-
-	var notGoing []string
-	for u := range notGoingMap {
-		notGoing = append(notGoing, u)
-	}
-
-	courtInfo := ""
-	if len(courtMentions) > 0 {
-		// Use the latest court mention
-		courtInfo = courtMentions[len(courtMentions)-1]
-	}
-
-	return SummaryResult{
-		Going:     going,
-		NotGoing:  notGoing,
-		CourtInfo: courtInfo,
-		Notes:     notes,
-	}
-}
-
-func cleanCourtOutput(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "Chưa có thông tin sân"
-	}
-	lines := strings.Split(s, "\n")
-	courtLine := ""
-	for _, line := range lines {
-		l := strings.TrimSpace(line)
-		if l == "" {
-			continue
-		}
-		lower := strings.ToLower(l)
-		if strings.Contains(l, "🏟️") || strings.Contains(lower, "sân") || strings.Contains(lower, "minh hải") {
-			courtLine = l
-			break
-		}
-	}
-	if courtLine != "" {
-		s = courtLine
-	}
-
-	for {
-		trimmed := false
-		s = strings.TrimSpace(s)
-		if strings.HasPrefix(s, "•") {
-			s = strings.TrimPrefix(s, "•")
-			trimmed = true
-		}
-		if strings.HasPrefix(s, "-") {
-			s = strings.TrimPrefix(s, "-")
-			trimmed = true
-		}
-		if strings.HasPrefix(s, "🏟️") {
-			s = strings.TrimPrefix(s, "🏟️")
-			trimmed = true
-		}
-		if strings.HasPrefix(s, "**Sân bãi:**") {
-			s = strings.TrimPrefix(s, "**Sân bãi:**")
-			trimmed = true
-		}
-		if strings.HasPrefix(s, "**Sân:**") {
-			s = strings.TrimPrefix(s, "**Sân:**")
-			trimmed = true
-		}
-		if strings.HasPrefix(s, "Sân bãi:") {
-			s = strings.TrimPrefix(s, "Sân bãi:")
-			trimmed = true
-		}
-		if strings.HasPrefix(s, "Sân:") {
-			s = strings.TrimPrefix(s, "Sân:")
-			trimmed = true
-		}
-		if !trimmed {
-			break
-		}
-	}
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "Chưa có thông tin sân"
-	}
-	return s
-}
-
-func (m *Manager) buildTranscript(messages []MessageRecord, goingReactions, notGoingReactions []string) string {
-	return m.buildMessagesTranscript(messages)
-}
-
-func (m *Manager) buildMessagesTranscript(messages []MessageRecord) string {
-	var sb strings.Builder
-	for _, msg := range messages {
-		name := m.ResolveDisplayName(msg.UserID, msg.Username)
-		if name == "" {
-			name = msg.DisplayName
-		}
-		if name == "" {
-			name = msg.Username
-		}
-		sb.WriteString(fmt.Sprintf("- %s: %s\n", name, msg.Content))
-	}
-	return sb.String()
-}
-
-func (m *Manager) callOpenAICourtInfo(ctx context.Context, messages []MessageRecord) (string, error) {
-	transcript := m.buildMessagesTranscript(messages)
-	if strings.TrimSpace(transcript) == "" {
-		return "Chưa có thông tin sân", nil
-	}
-
-	baseURL := m.cfg.OpenAIBaseURL
-	if baseURL == "" {
-		baseURL = "https://llm.mrdnd.dev/v1"
-	}
-	endpoint := strings.TrimRight(baseURL, "/") + "/chat/completions"
-
-	model := m.cfg.OpenAIModel
-	if model == "" {
-		model = "gpt-4o-mini"
-	}
-
-	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{
-				"role": "system",
-				"content": "Bạn là trợ lý cho câu lạc bộ cầu lông Vinh-CL. Nhiệm vụ của bạn là đọc các tin nhắn thảo luận trong nhóm và trích xuất thông tin về SÂN BÃI ĐÃ ĐẶT (tên sân, số sân, khung giờ đánh nếu có).\n" +
-					"QUY TẮC:\n" +
-					"1. Chỉ trích xuất thông tin sân bãi, số sân và khung giờ chơi (ví dụ: 'Sân Minh Hải, Sân 6, khung giờ 19:30 - 21:30 (tối nay)').\n" +
-					"2. TUYỆT ĐỐI KHÔNG liệt kê danh sách người tham gia hay người vắng mặt.\n" +
-					"3. Nếu trong tin nhắn chưa có ai chốt sân hoặc chưa có thông tin đặt sân, hãy trả lời ngắn gọn: 'Chưa có thông tin sân'.",
-			},
-			{
-				"role":    "user",
-				"content": fmt.Sprintf("Dưới đây là các tin nhắn trao đổi trong nhóm:\n\n%s\n\nHãy trích xuất thông tin sân bãi đã đặt:", transcript),
-			},
-		},
-		"temperature": 0.2,
-	}
-
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if m.cfg.OpenAIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+m.cfg.OpenAIKey)
-	}
-
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("openai api HTTP %d: %s", resp.StatusCode, string(b))
-	}
-
-	var openAIResp struct {
-		Choices []struct {
-			Message struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&openAIResp); err != nil {
-		return "", err
-	}
-
-	if len(openAIResp.Choices) > 0 {
-		return strings.TrimSpace(openAIResp.Choices[0].Message.Content), nil
-	}
-
-	return "", fmt.Errorf("empty openai choices response")
-}
-
-func (m *Manager) callOpenAISummary(ctx context.Context, messages []MessageRecord, goingReactions, notGoingReactions []string) (string, error) {
-	return m.callOpenAICourtInfo(ctx, messages)
-}
-
-func (m *Manager) callGeminiCourtInfo(ctx context.Context, messages []MessageRecord) (string, error) {
-	transcript := m.buildMessagesTranscript(messages)
-	if strings.TrimSpace(transcript) == "" {
-		return "Chưa có thông tin sân", nil
-	}
-
-	prompt := fmt.Sprintf(
-		"Dưới đây là các tin nhắn thảo luận trong nhóm chat câu lạc bộ cầu lông Vinh-CL:\n\n%s\n\n"+
-			"Hãy trích xuất ngắn gọn thông tin về SÂN BÃI ĐÃ ĐẶT (tên sân, số sân, khung giờ chơi nếu có).\n"+
-			"QUY TẮC:\n"+
-			"1. Chỉ trích xuất thông tin sân bãi và giờ đánh. TUYỆT ĐỐI KHÔNG liệt kê danh sách người tham gia hoặc người vắng mặt.\n"+
-			"2. Nếu chưa có thông tin đặt sân nào trong các tin nhắn, hãy trả về chính xác: 'Chưa có thông tin sân'.\n"+
-			"Chỉ trả về nội dung ngắn gọn về sân bãi, không thêm lời chào hay giải thích rườm rà.",
-		transcript,
-	)
-
-	payload := map[string]any{
-		"contents": []map[string]any{
-			{
-				"parts": []map[string]string{
-					{"text": prompt},
-				},
-			},
-		},
-	}
-
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=%s", m.cfg.GeminiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("gemini api HTTP %d: %s", resp.StatusCode, string(b))
-	}
-
-	var geminiResp struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&geminiResp); err != nil {
-		return "", err
-	}
-
-	if len(geminiResp.Candidates) > 0 && len(geminiResp.Candidates[0].Content.Parts) > 0 {
-		return strings.TrimSpace(geminiResp.Candidates[0].Content.Parts[0].Text), nil
-	}
-
-	return "", fmt.Errorf("empty gemini response")
-}
-
-func (m *Manager) callGeminiSummary(ctx context.Context, messages []MessageRecord, goingReactions, notGoingReactions []string) (string, error) {
-	return m.callGeminiCourtInfo(ctx, messages)
 }
 
 func parseAIConfirmJSON(rawContent string) (court, matchTime, matchDate string, err error) {
@@ -2160,7 +1693,6 @@ func (m *Manager) formatPreviousMatchSummary(day, date string, participants []Pa
 
 func (m *Manager) formatActiveSummary(ctx context.Context) string {
 	m.mu.Lock()
-	messages := append([]MessageRecord(nil), m.state.Messages...)
 	confirmed := m.state.Confirmed
 	confirmedBy := m.state.ConfirmedBy
 	matchDay := m.state.MatchDay
@@ -2169,7 +1701,7 @@ func (m *Manager) formatActiveSummary(ctx context.Context) string {
 	courtBooked := m.state.CourtBooked
 	m.mu.Unlock()
 
-	summary := m.SummarizeMessages(ctx, messages)
+	summary := m.SummarizeMessages(ctx)
 
 	var sb strings.Builder
 	sb.WriteString("📋 **TÌNH HÌNH ĐIỂM DANH HIỆN TẠI")
@@ -2279,9 +1811,6 @@ func (m *Manager) GetParticipantsForMoney() (matchDay string, matchDate string, 
 		}
 	}
 
-	// Check recent chat messages in current session for slot upgrades
-	current = m.enrichParticipantsWithMessagesLocked(current)
-
 	if len(current) > 0 {
 		sort.Slice(current, func(i, j int) bool {
 			return current[i].Username < current[j].Username
@@ -2295,24 +1824,6 @@ func (m *Manager) GetParticipantsForMoney() (matchDay string, matchDate string, 
 	}
 
 	return m.state.MatchDay, m.state.MatchDate, nil
-}
-
-func (m *Manager) enrichParticipantsWithMessagesLocked(participants []Participant) []Participant {
-	userMap := make(map[string]int)
-	for i, p := range participants {
-		userMap[strings.ToLower(p.Username)] = i
-	}
-
-	for _, msg := range m.state.Messages {
-		uLower := strings.ToLower(msg.Username)
-		idx, exists := userMap[uLower]
-		if exists {
-			if reTwoSlots.MatchString(msg.Content) && participants[idx].Slots < 2 {
-				participants[idx].Slots = 2
-			}
-		}
-	}
-	return participants
 }
 
 // ParseMoneyAmount parses strings like "45k", "45K", "45000", "45.000", "45" into integer VND amount.
@@ -2563,14 +2074,7 @@ func (m *Manager) LookupParticipant(query string) (userID, username string, ok b
 		}
 	}
 
-	// 4. Message records
-	for _, msg := range m.state.Messages {
-		if strings.ToLower(strings.TrimPrefix(msg.Username, "@")) == clean || msg.UserID == clean {
-			return msg.UserID, m.ResolveDisplayName(msg.UserID, msg.Username), true
-		}
-	}
-
-	// 5. User registry (known clan profiles & aliases)
+	// 4. User registry (known clan profiles & aliases)
 	if m.registry != nil {
 		if uid, uName, ok := m.registry.LookupUser(clean); ok {
 			return uid, m.ResolveDisplayName(uid, uName), true

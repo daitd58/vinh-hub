@@ -60,70 +60,6 @@ func TestNextMatchInfo(t *testing.T) {
 	}
 }
 
-func TestExtractMatchTime(t *testing.T) {
-	// Case 1: 19:30 detected on Tuesday
-	msgs := []MessageRecord{
-		{Username: "user1", Content: "+1"},
-		{Username: "user2", Content: "đặt sân rồi nha, 19:30 sân Minh Hải"},
-	}
-	h, m, found, str := ExtractMatchTime(msgs, false)
-	if !found || h != 19 || m != 30 || str != "19:30" {
-		t.Errorf("expected 19:30, got %d:%d (%s), found=%v", h, m, str, found)
-	}
-
-	// Case 2: 19h detected
-	msgs2 := []MessageRecord{
-		{Username: "user1", Content: "chốt 19h sân 1 sân 2 nha"},
-	}
-	h, m, found, str = ExtractMatchTime(msgs2, false)
-	if !found || h != 19 || m != 0 || str != "19:00" {
-		t.Errorf("expected 19:00, got %d:%d (%s), found=%v", h, m, str, found)
-	}
-
-	// Case 3: Saturday 2-4
-	msgs3 := []MessageRecord{
-		{Username: "user1", Content: "vay chac e dat 2 san 2-4 nha"},
-	}
-	h, m, found, str = ExtractMatchTime(msgs3, true)
-	if !found || h != 14 || m != 0 || str != "14:00" {
-		t.Errorf("expected 14:00 on Saturday, got %d:%d (%s), found=%v", h, m, str, found)
-	}
-
-	// Case 4: No time found -> returns fallback default
-	var emptyMsgs []MessageRecord
-	h, m, found, str = ExtractMatchTime(emptyMsgs, false)
-	if found || h != 19 || m != 0 || str != "19:00 - 19:30" {
-		t.Errorf("expected fallback 19:00 - 19:30, got %d:%d (%s), found=%v", h, m, str, found)
-	}
-}
-
-func TestParseMessagesNLP(t *testing.T) {
-	msgs := []MessageRecord{
-		{UserID: "1", Username: "dai.trinhduc", Content: "+1 slot nha"},
-		{UserID: "2", Username: "hoang.nguyen", Content: "e nay off fullday xin off nha mn"},
-		{UserID: "3", Username: "tai.cumanhtuan", Content: "chiều đánh giao lưu"},
-		{UserID: "4", Username: "duy.tran", Content: "sân 1 sân 2 nha mn"},
-		{UserID: "1", Username: "dai.trinhduc", Content: "Minh Hải nha"},
-	}
-
-	summary := ParseMessagesNLP(msgs)
-
-	// Going: dai.trinhduc, tai.cumanhtuan
-	if len(summary.Going) != 2 {
-		t.Errorf("expected 2 going, got %d: %v", len(summary.Going), summary.Going)
-	}
-
-	// Not going: hoang.nguyen
-	if len(summary.NotGoing) != 1 || summary.NotGoing[0] != "hoang.nguyen" {
-		t.Errorf("expected hoang.nguyen in not going, got %v", summary.NotGoing)
-	}
-
-	// Court: Minh Hải nha (latest court mention)
-	if !strings.Contains(summary.CourtInfo, "Minh Hải") {
-		t.Errorf("expected court info to contain Minh Hải, got %q", summary.CourtInfo)
-	}
-}
-
 func TestManager_TriggerDiemDanh(t *testing.T) {
 	sender := &mockSender{}
 	mgr := NewManager(Config{
@@ -180,7 +116,7 @@ func TestManager_RecordReaction(t *testing.T) {
 	// User 3 reacts cong1 (going)
 	mgr.RecordReaction("sport-chan", "m1", "u3", "nam.nguyen", "cong1", false, 1)
 
-	summary := mgr.SummarizeMessages(context.Background(), nil)
+	summary := mgr.SummarizeMessages(context.Background())
 	if len(summary.Going) != 2 {
 		t.Errorf("expected 2 going, got %d: %v", len(summary.Going), summary.Going)
 	}
@@ -190,7 +126,7 @@ func TestManager_RecordReaction(t *testing.T) {
 
 	// User 2 switches to :cong1:
 	mgr.RecordReaction("sport-chan", "m1", "u2", "hoang.nguyen", ":cong1:", false, 1)
-	summary2 := mgr.SummarizeMessages(context.Background(), nil)
+	summary2 := mgr.SummarizeMessages(context.Background())
 	if len(summary2.Going) != 3 {
 		t.Errorf("expected 3 going after switch, got %d: %v", len(summary2.Going), summary2.Going)
 	}
@@ -200,7 +136,7 @@ func TestManager_RecordReaction(t *testing.T) {
 
 	// User 1 removes reaction (undo)
 	mgr.RecordReaction("sport-chan", "m1", "u1", "dai.trinhduc", ":cong1:", true, 0)
-	summary3 := mgr.SummarizeMessages(context.Background(), nil)
+	summary3 := mgr.SummarizeMessages(context.Background())
 	if len(summary3.Going) != 2 {
 		t.Errorf("expected 2 going after un-react, got %d: %v", len(summary3.Going), summary3.Going)
 	}
@@ -231,7 +167,7 @@ func TestManager_RecordReaction_MultipleSlots(t *testing.T) {
 	}
 
 	// Verify SummarizeMessages output format
-	summary := mgr.SummarizeMessages(context.Background(), nil)
+	summary := mgr.SummarizeMessages(context.Background())
 	if summary.TotalSlots != 2 {
 		t.Errorf("expected TotalSlots = 2, got %d", summary.TotalSlots)
 	}
@@ -292,10 +228,10 @@ func TestManager_TriggerReminder(t *testing.T) {
 	mgr.RecordReaction("test-chan", "m0", "u1", "nam.nguyen", ":cong1:", false, 1)
 	mgr.RecordReaction("test-chan", "m0", "u2", "viet.le", ":tru1:", false, 1)
 
-	// Add messages
-	mgr.RecordMessage("test-chan", "m1", "u1", "nam.nguyen", "e đi nha")
-	mgr.RecordMessage("test-chan", "m2", "u2", "viet.le", "bận rồi xin off")
-	mgr.RecordMessage("test-chan", "m3", "u3", "truong.tran", "sân 3 sân 4 nha")
+	mgr.mu.Lock()
+	mgr.state.CourtBooked = "Sân 3 Sân 4"
+	mgr.state.Confirmed = true
+	mgr.mu.Unlock()
 
 	now := time.Date(2026, 11, 17, 17, 0, 0, 0, time.UTC) // Tuesday 17:00
 	err := mgr.TriggerReminder(context.Background(), now)
@@ -315,7 +251,7 @@ func TestManager_TriggerReminder(t *testing.T) {
 	if !strings.Contains(sender.lastText, "viet.le") {
 		t.Errorf("expected viet.le in absences, got %q", sender.lastText)
 	}
-	if !strings.Contains(sender.lastText, "sân 3 sân 4 nha") {
+	if !strings.Contains(sender.lastText, "Sân 3 Sân 4") {
 		t.Errorf("expected court info in reminder, got %q", sender.lastText)
 	}
 }
@@ -1037,7 +973,7 @@ func TestBillIDGenerationAndCustomTagSplit(t *testing.T) {
 	}
 }
 
-func TestAttendanceStrictlyFromReactionsAndCourtFromChat(t *testing.T) {
+func TestAttendanceStrictlyFromReactions(t *testing.T) {
 	mgr := NewManager(Config{
 		ChannelID: "sport-chan",
 		StatePath: filepath.Join(t.TempDir(), "test_badminton.json"),
@@ -1047,12 +983,11 @@ func TestAttendanceStrictlyFromReactionsAndCourtFromChat(t *testing.T) {
 	mgr.RecordReaction("sport-chan", "m0", "u_a", "anh.le", ":cong1:", false, 1)
 	mgr.RecordReaction("sport-chan", "m0", "u_b", "binh.tran", ":tru1:", false, 1)
 
-	// In chat, other users send messages but DO NOT react
+	// In chat, other users send messages but DO NOT react (must be ignored)
 	mgr.RecordMessage("sport-chan", "m1", "u_c", "cuong.pham", "+1 em di nha")
 	mgr.RecordMessage("sport-chan", "m2", "u_d", "dung.hoang", "bận rồi xin off")
-	mgr.RecordMessage("sport-chan", "m3", "u_e", "em.nguyen", "Sân Minh Hải, Sân 6, khung giờ 19:30 - 21:30 (tối nay)")
 
-	summary := mgr.SummarizeMessages(context.Background(), mgr.state.Messages)
+	summary := mgr.SummarizeMessages(context.Background())
 
 	// Going must strictly be UserA only
 	if len(summary.Going) != 1 || !strings.Contains(summary.Going[0], "anh.le") {
@@ -1062,11 +997,6 @@ func TestAttendanceStrictlyFromReactionsAndCourtFromChat(t *testing.T) {
 	// NotGoing must strictly be UserB only
 	if len(summary.NotGoing) != 1 || !strings.Contains(summary.NotGoing[0], "binh.tran") {
 		t.Fatalf("expected strictly UserB in not going, got: %v", summary.NotGoing)
-	}
-
-	// Court info must be extracted from UserE's chat message
-	if !strings.Contains(summary.CourtInfo, "Minh Hải") || !strings.Contains(summary.CourtInfo, "Sân 6") {
-		t.Fatalf("expected court info to contain Minh Hải Sân 6, got: %q", summary.CourtInfo)
 	}
 
 	// Verify formatted output in GetSummary
@@ -1083,8 +1013,8 @@ func TestAttendanceStrictlyFromReactionsAndCourtFromChat(t *testing.T) {
 	if !strings.Contains(text, "Vắng mặt (1 người):") || !strings.Contains(text, "binh.tran") {
 		t.Errorf("expected binh.tran in absences: %s", text)
 	}
-	if !strings.Contains(text, "Sân 6") {
-		t.Errorf("expected Sân 6 in court info: %s", text)
+	if !strings.Contains(text, "Chưa có thông tin sân") {
+		t.Errorf("expected Chưa có thông tin sân when unconfirmed: %s", text)
 	}
 }
 

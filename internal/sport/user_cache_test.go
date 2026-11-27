@@ -114,7 +114,7 @@ func TestBadminton_DeduplicationOfSonNT(t *testing.T) {
 	// In chat, someone writes from or mentions son.nt with +1
 	mgr.RecordMessage("1840689219983380480", "msg2", "uid_son_alias", "son.nt", "+1 nha mn")
 
-	summary := mgr.SummarizeMessages(context.Background(), mgr.state.Messages)
+	summary := mgr.SummarizeMessages(context.Background())
 
 	// There should only be 1 attendee in Going, named "son.nguyentruong1"
 	if len(summary.Going) != 1 {
