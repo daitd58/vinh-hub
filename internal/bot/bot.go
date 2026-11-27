@@ -625,8 +625,10 @@ func (b *Bot) handleMessage(m *mezon.ChannelMessage) {
 		b.handleCancelCommand(m)
 	case cmd == "*nhaclich" || cmd == "*vinhhub nhaclich":
 		b.handleNhacLichCommand(m)
-	case cmd == "*summary" || cmd == "*vinhhub summary":
-		b.handleSummaryCommand(m)
+	case cmd == "*summary" || cmd == "*vinhhub summary" ||
+		strings.HasPrefix(cmd, "*summary ") || strings.HasPrefix(cmd, "!summary ") || strings.HasPrefix(cmd, "/summary ") ||
+		strings.HasPrefix(cmd, "*vinhhub summary ") || strings.HasPrefix(cmd, "!vinhhub summary ") || strings.HasPrefix(cmd, "/vinhhub summary "):
+		b.handleSummaryCommand(m, text)
 	case strings.HasPrefix(cmd, "*split") || strings.HasPrefix(cmd, "!split") || strings.HasPrefix(cmd, "/split"):
 		b.handleSplitCommand(m, text)
 	case strings.HasPrefix(cmd, "*money") || strings.HasPrefix(cmd, "!money") || strings.HasPrefix(cmd, "/money") ||
@@ -870,7 +872,7 @@ func (b *Bot) handleNhacLichCommand(m *mezon.ChannelMessage) {
 	}
 }
 
-func (b *Bot) handleSummaryCommand(m *mezon.ChannelMessage) {
+func (b *Bot) handleSummaryCommand(m *mezon.ChannelMessage, text string) {
 	b.mu.RLock()
 	sportMgr := b.sportMgr
 	b.mu.RUnlock()
@@ -879,7 +881,16 @@ func (b *Bot) handleSummaryCommand(m *mezon.ChannelMessage) {
 		_ = b.reply(m, "Tính năng thể thao chưa được cấu hình.")
 		return
 	}
-	sum := sportMgr.GetSummary(context.Background())
+
+	args := strings.TrimSpace(text)
+	for _, pfx := range []string{"*vinhhub summary", "!vinhhub summary", "/vinhhub summary", "*summary", "!summary", "/summary"} {
+		if strings.HasPrefix(strings.ToLower(args), pfx) {
+			args = strings.TrimSpace(args[len(pfx):])
+			break
+		}
+	}
+
+	sum := sportMgr.GetSummaryWithArgs(context.Background(), args)
 	_ = b.reply(m, sum)
 }
 

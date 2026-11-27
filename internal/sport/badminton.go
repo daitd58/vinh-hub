@@ -1111,6 +1111,19 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 		if err == nil {
 			dateSpecified = spec
 			if dateSpecified {
+				// If switching back to previous match date, restore its participants if current session has none
+				if dt == m.state.PreviousMatchDate && len(m.state.PreviousMatchParticipants) > 0 && len(m.state.GoingParticipants) == 0 && len(m.state.ReactionsGoing) == 0 {
+					if m.state.GoingParticipants == nil {
+						m.state.GoingParticipants = make(map[string]Participant)
+					}
+					if m.state.ReactionsGoing == nil {
+						m.state.ReactionsGoing = make(map[string]string)
+					}
+					for _, p := range m.state.PreviousMatchParticipants {
+						m.state.GoingParticipants[p.UserID] = p
+						m.state.ReactionsGoing[p.UserID] = p.Username
+					}
+				}
 				m.state.MatchDay = d
 				m.state.MatchDate = dt
 			}
@@ -1973,6 +1986,113 @@ func (m *Manager) sendWithRoleMention(ctx context.Context, text string) (string,
 
 // GetSummary returns the current summary (used for interactive *summary command).
 func (m *Manager) GetSummary(ctx context.Context) string {
+	return m.GetSummaryWithArgs(ctx, "")
+}
+
+// GetSummaryWithArgs returns the summary, optionally filtering by date keywords (e.g. "hom nay", "t6", "t7", "prev").
+func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
+	m.mu.Lock()
+	now := time.Now().In(m.cfg.Timezone)
+	todayStr := now.Format("02/01/2006")
+	lowArgs := strings.ToLower(strings.TrimSpace(args))
+
+	prevDay := m.state.PreviousMatchDay
+	prevDate := m.state.PreviousMatchDate
+	prevParticipants := append([]Participant(nil), m.state.PreviousMatchParticipants...)
+
+	matchDateStr := m.state.MatchDate
+	currentInFuture := false
+	if matchDateStr != "" {
+		if t, err := time.ParseInLocation("02/01/2006", matchDateStr, m.cfg.Timezone); err == nil {
+			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
+			if t.After(today) {
+				currentInFuture = true
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	wantToday := strings.Contains(lowArgs, "hom nay") || strings.Contains(lowArgs, "hôm nay") ||
+		strings.Contains(lowArgs, "nay") || strings.Contains(lowArgs, "toi nay") || strings.Contains(lowArgs, "tối nay") ||
+		strings.Contains(lowArgs, "prev") || strings.Contains(lowArgs, "truoc") || strings.Contains(lowArgs, "trước") ||
+		strings.Contains(lowArgs, "t6") || strings.Contains(lowArgs, "thứ 6") || strings.Contains(lowArgs, "thứ sáu")
+
+	wantFuture := strings.Contains(lowArgs, "t7") || strings.Contains(lowArgs, "thứ 7") || strings.Contains(lowArgs, "thứ bảy") ||
+		strings.Contains(lowArgs, "mai") || strings.Contains(lowArgs, "ngày mai") || strings.Contains(lowArgs, "ngay mai") ||
+		strings.Contains(lowArgs, "next") || strings.Contains(lowArgs, "tiep theo") || strings.Contains(lowArgs, "tiếp theo")
+
+	// If user explicitly asks for today / previous match
+	if wantToday && len(prevParticipants) > 0 {
+		return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+	}
+
+	// If user explicitly asks for future match (e.g. *summary t7)
+	if wantFuture {
+		return m.formatActiveSummary(ctx)
+	}
+
+	// Default (args == ""):
+	// If active session is in the future AND we have a previous match from today, display both!
+	if currentInFuture && prevDate == todayStr && len(prevParticipants) > 0 && lowArgs == "" {
+		prevPart := m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+		currPart := m.formatActiveSummary(ctx)
+		return fmt.Sprintf("%s\n---\n%s", prevPart, currPart)
+	}
+
+	return m.formatActiveSummary(ctx)
+}
+
+func (m *Manager) formatPreviousMatchSummary(day, date string, participants []Participant) string {
+	var sb strings.Builder
+	dayUpper := strings.ToUpper(day)
+	if dayUpper == "" {
+		dayUpper = "HÔM NAY"
+	}
+	sb.WriteString(fmt.Sprintf("📋 **TÌNH HÌNH ĐIỂM DANH - %s", dayUpper))
+	if date != "" {
+		sb.WriteString(fmt.Sprintf(" (%s)", date))
+	}
+	sb.WriteString(":**\n")
+
+	var going []string
+	totalSlots := 0
+	for _, p := range participants {
+		disp := m.ResolveDisplayName(p.UserID, p.Username)
+		if disp == "" {
+			disp = m.ResolveDisplayName(p.UserID, p.DisplayName)
+		}
+		if disp == "" {
+			disp = p.Username
+		}
+		if p.Slots > 1 {
+			disp = fmt.Sprintf("%s (+%d)", disp, p.Slots-1)
+		}
+		going = append(going, disp)
+		totalSlots += p.Slots
+	}
+	sort.Strings(going)
+
+	if len(going) > 0 {
+		slotText := fmt.Sprintf("%d người", len(going))
+		if totalSlots > len(going) {
+			slotText = fmt.Sprintf("%d người - %d slot", len(going), totalSlots)
+		}
+		sb.WriteString(fmt.Sprintf("• ✅ **Tham gia (%s):** %s\n", slotText, strings.Join(going, ", ")))
+	} else {
+		sb.WriteString("• ✅ **Tham gia:** Chưa có ai điểm danh\n")
+	}
+
+	m.mu.Lock()
+	court := m.state.CourtBooked
+	m.mu.Unlock()
+	if court != "" && !strings.EqualFold(court, "Chưa có thông tin sân") {
+		sb.WriteString(fmt.Sprintf("• 🏟️ **Sân:** %s\n", court))
+	}
+
+	return sb.String()
+}
+
+func (m *Manager) formatActiveSummary(ctx context.Context) string {
 	m.mu.Lock()
 	messages := append([]MessageRecord(nil), m.state.Messages...)
 	confirmed := m.state.Confirmed

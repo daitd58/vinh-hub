@@ -1345,3 +1345,72 @@ func TestTick_ReminderOnlyWhenConfirmed(t *testing.T) {
 	}
 }
 
+func TestSummaryWithArgs_TodayAndFutureDistinction(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:      true,
+		ClanID:       "c1",
+		ChannelID:    "ch1",
+		AdminUserIDs: []string{"admin1"},
+		Timezone:     loc,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
+	}, sender)
+
+	now := time.Now().In(loc)
+	todayStr := now.Format("02/01/2006")
+
+	// Set previous match as today (e.g. Friday), and current session as Saturday (future)
+	mgr.state.PreviousMatchDate = todayStr
+	mgr.state.PreviousMatchDay = "Thứ Sáu"
+	mgr.state.PreviousMatchParticipants = []Participant{
+		{UserID: "u1", Username: "dai.trinhduc", Slots: 2},
+		{UserID: "u2", Username: "nam.nguyen", Slots: 1},
+	}
+
+	mgr.state.MatchDate = now.AddDate(0, 0, 1).Format("02/01/2006") // Saturday
+	mgr.state.MatchDay = "Thứ Bảy"
+	mgr.state.GoingParticipants = make(map[string]Participant)
+	mgr.state.ReactionsGoing = make(map[string]string)
+
+	// 1. Default *summary should display BOTH today and future
+	sumBoth := mgr.GetSummary(context.Background())
+	if !strings.Contains(sumBoth, "THỨ SÁU") || !strings.Contains(sumBoth, "dai.trinhduc (+1)") {
+		t.Errorf("expected today's match in summary, got:\n%s", sumBoth)
+	}
+	if !strings.Contains(sumBoth, "THỨ BẢY") {
+		t.Errorf("expected Saturday's match in summary, got:\n%s", sumBoth)
+	}
+
+	// 2. *summary hom nay should display today's match only
+	sumToday := mgr.GetSummaryWithArgs(context.Background(), "hom nay")
+	if !strings.Contains(sumToday, "THỨ SÁU") || !strings.Contains(sumToday, "dai.trinhduc (+1)") {
+		t.Errorf("expected today's match in sumToday, got:\n%s", sumToday)
+	}
+	if strings.Contains(sumToday, "THỨ BẢY") {
+		t.Errorf("did not expect Saturday in sumToday, got:\n%s", sumToday)
+	}
+
+	// 3. *summary t7 should display Saturday's match only
+	sumT7 := mgr.GetSummaryWithArgs(context.Background(), "t7")
+	if !strings.Contains(sumT7, "THỨ BẢY") {
+		t.Errorf("expected Saturday in sumT7, got:\n%s", sumT7)
+	}
+	if strings.Contains(sumT7, "THỨ SÁU") {
+		t.Errorf("did not expect Friday in sumT7, got:\n%s", sumT7)
+	}
+
+	// 4. ConfirmMatch for today restores previous participants
+	_, err := mgr.ConfirmMatch(context.Background(), "admin1", "admin", "hom nay 19:30 san 3")
+	if err != nil {
+		t.Fatalf("ConfirmMatch failed: %v", err)
+	}
+	if mgr.state.MatchDate != todayStr || mgr.state.MatchDay != "Thứ Sáu" {
+		t.Errorf("expected MatchDate to be today %s, got %s", todayStr, mgr.state.MatchDate)
+	}
+	if len(mgr.state.GoingParticipants) != 2 {
+		t.Errorf("expected 2 participants restored, got %d", len(mgr.state.GoingParticipants))
+	}
+}
+
+
