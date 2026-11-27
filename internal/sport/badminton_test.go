@@ -1413,4 +1413,60 @@ func TestSummaryWithArgs_TodayAndFutureDistinction(t *testing.T) {
 	}
 }
 
+func TestRecordReaction_RoutesByMessageIDBetweenPreviousAndCurrentMatch(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:   true,
+		ClanID:    "c1",
+		ChannelID: "sport-chan",
+		Timezone:  loc,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+	}, sender)
+
+	mgr.state.PreviousDiemDanhMessageID = "msg-fri"
+	mgr.state.PreviousMatchDate = "27/11/2026"
+	mgr.state.PreviousMatchDay = "Thứ Sáu"
+	mgr.state.PreviousMatchParticipants = []Participant{
+		{UserID: "u1", Username: "don.nguyenthanh", Slots: 1},
+	}
+
+	mgr.state.DiemDanhMessageID = "msg-sat"
+	mgr.state.MatchDate = "28/11/2026"
+	mgr.state.MatchDay = "Thứ Bảy"
+	mgr.state.GoingParticipants = make(map[string]Participant)
+	mgr.state.ReactionsGoing = make(map[string]string)
+	mgr.state.ReactionsNotGoing = make(map[string]string)
+
+	// 1. User reacts :cong1: to Friday's old message -> must go to PreviousMatchParticipants only
+	mgr.RecordReaction("sport-chan", "msg-fri", "u2", "hau.duongphuc", ":cong1:", false, 1)
+	if len(mgr.state.PreviousMatchParticipants) != 2 {
+		t.Fatalf("expected 2 participants on Friday match, got %d", len(mgr.state.PreviousMatchParticipants))
+	}
+	if len(mgr.state.GoingParticipants) != 0 {
+		t.Fatalf("expected 0 participants on Saturday match, got %d", len(mgr.state.GoingParticipants))
+	}
+
+	// 2. User reacts :cong1: to Saturday's current message -> must go to GoingParticipants only
+	mgr.RecordReaction("sport-chan", "msg-sat", "u3", "tuan.phamminh2", ":cong1:", false, 1)
+	if len(mgr.state.GoingParticipants) != 1 {
+		t.Fatalf("expected 1 participant on Saturday match, got %d", len(mgr.state.GoingParticipants))
+	}
+	if len(mgr.state.PreviousMatchParticipants) != 2 {
+		t.Fatalf("expected Friday match to still have 2 participants, got %d", len(mgr.state.PreviousMatchParticipants))
+	}
+
+	// 3. Reaction on an unrelated message must be ignored
+	mgr.RecordReaction("sport-chan", "msg-unrelated", "u4", "other.user", ":cong1:", false, 1)
+	if len(mgr.state.GoingParticipants) != 1 || len(mgr.state.PreviousMatchParticipants) != 2 {
+		t.Fatalf("expected unrelated message reaction to be ignored")
+	}
+
+	// 4. Removing reaction on Friday's message removes from PreviousMatchParticipants only
+	mgr.RecordReaction("sport-chan", "msg-fri", "u2", "hau.duongphuc", ":cong1:", true, 0)
+	if len(mgr.state.PreviousMatchParticipants) != 1 || mgr.state.PreviousMatchParticipants[0].UserID != "u1" {
+		t.Fatalf("expected u2 removed from Friday match, got %+v", mgr.state.PreviousMatchParticipants)
+	}
+}
+
 

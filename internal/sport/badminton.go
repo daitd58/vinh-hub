@@ -118,6 +118,7 @@ type AttendanceState struct {
 	PreviousMatchParticipants []Participant          `json:"previous_match_participants,omitempty"`
 	PreviousMatchDay           string                 `json:"previous_match_day,omitempty"`
 	PreviousMatchDate          string                 `json:"previous_match_date,omitempty"`
+	PreviousDiemDanhMessageID  string                 `json:"previous_diemdanh_message_id,omitempty"`
 	CustomPaymentQR            string                 `json:"custom_payment_qr,omitempty"`
 	NextBillNumber             int                    `json:"next_bill_number,omitempty"`
 	CurrentBill                *BillSession           `json:"current_bill,omitempty"`
@@ -422,6 +423,29 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 		return
 	}
 
+	rawUsername := username
+	if rawUsername == "" {
+		rawUsername = userID
+	}
+	displayName := m.ResolveDisplayName(userID, rawUsername)
+	if displayName == "" {
+		displayName = rawUsername
+	}
+
+	// Route reaction by messageID when attendance message IDs are tracked.
+	if m.state.PreviousDiemDanhMessageID != "" && messageID == m.state.PreviousDiemDanhMessageID {
+		slots := m.recordReactionOnPreviousLocked(userID, displayName, isGoing, isNotGoing, isRemove, count)
+		m.saveStateLocked()
+		m.log.Info("recorded sport reaction on previous match", "user", displayName, "username", rawUsername, "emoji", emoji, "is_remove", isRemove, "slots", slots,
+			"prev_going_count", len(m.state.PreviousMatchParticipants), "msg_id", messageID)
+		return
+	}
+
+	if m.state.DiemDanhMessageID != "" && messageID != m.state.DiemDanhMessageID {
+		m.log.Debug("ignoring reaction on unrelated message", "msg_id", messageID, "active_msg_id", m.state.DiemDanhMessageID)
+		return
+	}
+
 	if m.state.ReactionsGoing == nil {
 		m.state.ReactionsGoing = make(map[string]string)
 	}
@@ -430,15 +454,6 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 	}
 	if m.state.GoingParticipants == nil {
 		m.state.GoingParticipants = make(map[string]Participant)
-	}
-
-	rawUsername := username
-	if rawUsername == "" {
-		rawUsername = userID
-	}
-	displayName := m.ResolveDisplayName(userID, rawUsername)
-	if displayName == "" {
-		displayName = rawUsername
 	}
 
 	slots := 0
@@ -453,30 +468,12 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 	} else {
 		if isGoing {
 			existing, exists := m.state.GoingParticipants[userID]
-			if exists {
-				if count > existing.Slots {
-					slots = count
-				} else if count <= 1 {
-					slots = existing.Slots + 1
-				} else {
-					slots = existing.Slots
-				}
-				existing.DisplayName = displayName
-				existing.Username = displayName
-				existing.Slots = slots
-				m.state.GoingParticipants[userID] = existing
-			} else {
-				if count > 1 {
-					slots = count
-				} else {
-					slots = 1
-				}
-				m.state.GoingParticipants[userID] = Participant{
-					UserID:      userID,
-					Username:    displayName,
-					DisplayName: displayName,
-					Slots:       slots,
-				}
+			slots = computeUpdatedSlots(existing.Slots, exists, count)
+			m.state.GoingParticipants[userID] = Participant{
+				UserID:      userID,
+				Username:    displayName,
+				DisplayName: displayName,
+				Slots:       slots,
 			}
 			m.state.ReactionsGoing[userID] = displayName
 			delete(m.state.ReactionsNotGoing, userID)
@@ -490,6 +487,74 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 	m.saveStateLocked()
 	m.log.Info("recorded sport reaction", "user", displayName, "username", rawUsername, "emoji", emoji, "is_remove", isRemove, "slots", slots,
 		"going_count", len(m.state.ReactionsGoing), "not_going_count", len(m.state.ReactionsNotGoing))
+}
+
+func computeUpdatedSlots(existingSlots int, exists bool, count int) int {
+	if exists {
+		if count > existingSlots {
+			return count
+		}
+		if count <= 1 {
+			return existingSlots + 1
+		}
+		return existingSlots
+	}
+	if count > 1 {
+		return count
+	}
+	return 1
+}
+
+func (m *Manager) recordReactionOnPreviousLocked(userID, displayName string, isGoing, isNotGoing, isRemove bool, count int) int {
+	slots := 0
+	idx := -1
+	for i, p := range m.state.PreviousMatchParticipants {
+		if p.UserID == userID {
+			idx = i
+			break
+		}
+	}
+
+	if isRemove || isNotGoing {
+		if isGoing || isNotGoing {
+			if idx >= 0 {
+				m.state.PreviousMatchParticipants = append(
+					m.state.PreviousMatchParticipants[:idx],
+					m.state.PreviousMatchParticipants[idx+1:]...,
+				)
+			}
+		}
+	} else if isGoing {
+		if idx >= 0 {
+			slots = computeUpdatedSlots(m.state.PreviousMatchParticipants[idx].Slots, true, count)
+			m.state.PreviousMatchParticipants[idx].Username = displayName
+			m.state.PreviousMatchParticipants[idx].DisplayName = displayName
+			m.state.PreviousMatchParticipants[idx].Slots = slots
+		} else {
+			slots = computeUpdatedSlots(0, false, count)
+			m.state.PreviousMatchParticipants = append(m.state.PreviousMatchParticipants, Participant{
+				UserID:      userID,
+				Username:    displayName,
+				DisplayName: displayName,
+				Slots:       slots,
+			})
+		}
+		sort.Slice(m.state.PreviousMatchParticipants, func(i, j int) bool {
+			return m.state.PreviousMatchParticipants[i].Username < m.state.PreviousMatchParticipants[j].Username
+		})
+	}
+
+	// Keep MatchHistory entry for PreviousMatchDate in sync if present
+	if m.state.PreviousMatchDate != "" {
+		for i := range m.state.MatchHistory {
+			if m.state.MatchHistory[i].MatchDate == m.state.PreviousMatchDate {
+				m.state.MatchHistory[i].Attendees = append([]Participant(nil), m.state.PreviousMatchParticipants...)
+				break
+			}
+		}
+	}
+
+	return slots
 }
 
 // RecordMessage stores incoming channel messages for the current attendance session.
@@ -1003,13 +1068,14 @@ func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, ma
 			prev = append(prev, Participant{UserID: uid, Username: name, Slots: 1})
 		}
 	}
-	if len(prev) > 0 {
+	if len(prev) > 0 || m.state.DiemDanhMessageID != "" {
 		sort.Slice(prev, func(i, j int) bool {
 			return prev[i].Username < prev[j].Username
 		})
 		m.state.PreviousMatchParticipants = prev
 		m.state.PreviousMatchDate = m.state.MatchDate
 		m.state.PreviousMatchDay = m.state.MatchDay
+		m.state.PreviousDiemDanhMessageID = m.state.DiemDanhMessageID
 	}
 
 	// Archive completed match into MatchHistory
