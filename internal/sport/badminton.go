@@ -1051,17 +1051,37 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 		if err == nil {
 			dateSpecified = spec
 			if dateSpecified {
-				// If switching back to previous match date, restore its participants if current session has none
-				if dt == m.state.PreviousMatchDate && len(m.state.PreviousMatchParticipants) > 0 && len(m.state.GoingParticipants) == 0 && len(m.state.ReactionsGoing) == 0 {
-					if m.state.GoingParticipants == nil {
-						m.state.GoingParticipants = make(map[string]Participant)
+				// If switching to PreviousMatchDate from a different MatchDate, swap active session and previous match!
+				if dt != m.state.MatchDate && dt == m.state.PreviousMatchDate && len(m.state.PreviousMatchParticipants) > 0 {
+					var currentAsPrev []Participant
+					for _, p := range m.state.GoingParticipants {
+						currentAsPrev = append(currentAsPrev, p)
 					}
-					if m.state.ReactionsGoing == nil {
-						m.state.ReactionsGoing = make(map[string]string)
+					if len(currentAsPrev) == 0 {
+						for uid, uname := range m.state.ReactionsGoing {
+							currentAsPrev = append(currentAsPrev, Participant{UserID: uid, Username: uname, Slots: 1})
+						}
 					}
-					for _, p := range m.state.PreviousMatchParticipants {
+					sort.Slice(currentAsPrev, func(i, j int) bool {
+						return currentAsPrev[i].Username < currentAsPrev[j].Username
+					})
+
+					prevParticipants := append([]Participant(nil), m.state.PreviousMatchParticipants...)
+					prevMsgID := m.state.PreviousDiemDanhMessageID
+
+					m.state.PreviousMatchParticipants = currentAsPrev
+					m.state.PreviousMatchDay = m.state.MatchDay
+					m.state.PreviousMatchDate = m.state.MatchDate
+					m.state.PreviousDiemDanhMessageID = m.state.DiemDanhMessageID
+
+					m.state.GoingParticipants = make(map[string]Participant)
+					m.state.ReactionsGoing = make(map[string]string)
+					for _, p := range prevParticipants {
 						m.state.GoingParticipants[p.UserID] = p
 						m.state.ReactionsGoing[p.UserID] = p.Username
+					}
+					if prevMsgID != "" {
+						m.state.DiemDanhMessageID = prevMsgID
 					}
 				}
 				m.state.MatchDay = d
@@ -1110,8 +1130,17 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 
 	tag := "@" + m.cfg.RoleName
 	goingCount := len(m.state.GoingParticipants)
+	totalSlots := 0
+	for _, p := range m.state.GoingParticipants {
+		totalSlots += p.Slots
+	}
 	if goingCount == 0 {
 		goingCount = len(m.state.ReactionsGoing)
+		totalSlots = goingCount
+	}
+	goingText := fmt.Sprintf("%d người", goingCount)
+	if totalSlots > goingCount {
+		goingText = fmt.Sprintf("%d người - %d slot", goingCount, totalSlots)
 	}
 
 	courtStr := m.state.CourtBooked
@@ -1125,14 +1154,14 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 			"• 📅 **Ngày:** **%s (%s)**\n"+
 			"• ⏰ **Giờ:** **%s**\n"+
 			"• 🏟️ **Sân:** %s\n"+
-			"• 👥 **Số người tham gia hiện tại:** %d người\n\n"+
+			"• 👥 **Số người tham gia hiện tại:** %s\n\n"+
 			"👉 Bot sẽ gửi thông báo nhắc trước **1 tiếng** cho mọi người chuẩn bị đồ nhé! 🔥",
 		strings.ToUpper(m.state.MatchDay), m.state.MatchDate,
 		dispUser, tag,
 		m.state.MatchDay, m.state.MatchDate,
 		m.state.MatchTime,
 		courtStr,
-		goingCount,
+		goingText,
 	)
 
 	_, err := m.sendWithRoleMention(ctx, msg)

@@ -1399,4 +1399,64 @@ func TestRecordReaction_RoutesByMessageIDBetweenPreviousAndCurrentMatch(t *testi
 	}
 }
 
+func TestConfirmMatch_SwapsParticipantsWhenConfirmingPreviousMatchDate(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:      true,
+		ClanID:       "c1",
+		ChannelID:    "ch1",
+		AdminUserIDs: []string{"admin1"},
+		Timezone:     loc,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
+	}, sender)
+
+	now := time.Now().In(loc)
+	todayStr := now.Format("02/01/2006")
+	tomorrowStr := now.AddDate(0, 0, 1).Format("02/01/2006")
+
+	// Today (Friday) archived with 4 people, 6 slots
+	mgr.state.PreviousDiemDanhMessageID = "msg-fri"
+	mgr.state.PreviousMatchDate = todayStr
+	mgr.state.PreviousMatchDay = "Thứ Sáu"
+	mgr.state.PreviousMatchParticipants = []Participant{
+		{UserID: "u1", Username: "dai.trinhduc", Slots: 2},
+		{UserID: "u2", Username: "don.nguyenthanh", Slots: 1},
+		{UserID: "u3", Username: "hau.duongphuc", Slots: 2},
+		{UserID: "u4", Username: "tai.cumanhtuan", Slots: 1},
+	}
+
+	// Tomorrow (Saturday) active with 3 different people
+	mgr.state.DiemDanhMessageID = "msg-sat"
+	mgr.state.MatchDate = tomorrowStr
+	mgr.state.MatchDay = "Thứ Bảy"
+	mgr.state.GoingParticipants = map[string]Participant{
+		"u2": {UserID: "u2", Username: "don.nguyenthanh", Slots: 1},
+		"u3": {UserID: "u3", Username: "hau.duongphuc", Slots: 1},
+		"u5": {UserID: "u5", Username: "tuan.phamminh2", Slots: 1},
+	}
+	mgr.state.ReactionsGoing = map[string]string{
+		"u2": "don.nguyenthanh",
+		"u3": "hau.duongphuc",
+		"u5": "tuan.phamminh2",
+	}
+
+	msg, err := mgr.ConfirmMatch(context.Background(), "admin1", "dai.trinhduc", "hom nay 19:00 Minh Hải")
+	if err != nil {
+		t.Fatalf("ConfirmMatch failed: %v", err)
+	}
+	if !strings.Contains(msg, "4 người - 6 slot") {
+		t.Errorf("expected '4 người - 6 slot' in confirm message, got:\n%s", msg)
+	}
+	if len(mgr.state.GoingParticipants) != 4 {
+		t.Errorf("expected 4 active participants for today, got %d", len(mgr.state.GoingParticipants))
+	}
+	if mgr.state.DiemDanhMessageID != "msg-fri" {
+		t.Errorf("expected active DiemDanhMessageID to be msg-fri, got %s", mgr.state.DiemDanhMessageID)
+	}
+	if len(mgr.state.PreviousMatchParticipants) != 3 || mgr.state.PreviousDiemDanhMessageID != "msg-sat" {
+		t.Errorf("expected Saturday's 3 participants preserved in PreviousMatchParticipants, got %+v", mgr.state.PreviousMatchParticipants)
+	}
+}
+
 
