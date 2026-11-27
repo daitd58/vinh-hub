@@ -1441,7 +1441,7 @@ func TestConfirmMatch_SwapsParticipantsWhenConfirmingPreviousMatchDate(t *testin
 		"u5": "tuan.phamminh2",
 	}
 
-	msg, err := mgr.ConfirmMatch(context.Background(), "admin1", "dai.trinhduc", "hom nay 19:00 Minh Hải")
+	msg, err := mgr.ConfirmMatch(context.Background(), "admin1", "dai.trinhduc", "hom nay 19:00 sân Minh Hải")
 	if err != nil {
 		t.Fatalf("ConfirmMatch failed: %v", err)
 	}
@@ -1456,6 +1456,23 @@ func TestConfirmMatch_SwapsParticipantsWhenConfirmingPreviousMatchDate(t *testin
 	}
 	if len(mgr.state.PreviousMatchParticipants) != 3 || mgr.state.PreviousDiemDanhMessageID != "msg-sat" {
 		t.Errorf("expected Saturday's 3 participants preserved in PreviousMatchParticipants, got %+v", mgr.state.PreviousMatchParticipants)
+	}
+
+	// Verify *summary hom nay and *summary t7 after swap
+	sumToday := mgr.GetSummaryWithArgs(context.Background(), "hom nay")
+	if !strings.Contains(sumToday, "THỨ SÁU") || !strings.Contains(sumToday, "4 người - 6 slot") || !strings.Contains(sumToday, "Sân Minh Hải") {
+		t.Errorf("expected Friday 4 người - 6 slot in sumToday after swap, got:\n%s", sumToday)
+	}
+	if strings.Contains(sumToday, "THỨ BẢY") {
+		t.Errorf("did not expect Saturday in sumToday after swap, got:\n%s", sumToday)
+	}
+
+	sumSat := mgr.GetSummaryWithArgs(context.Background(), "t7")
+	if !strings.Contains(sumSat, "THỨ BẢY") || !strings.Contains(sumSat, "tuan.phamminh2") {
+		t.Errorf("expected Saturday 3 people in sumSat after swap, got:\n%s", sumSat)
+	}
+	if strings.Contains(sumSat, "Sân Minh Hải") {
+		t.Errorf("did not expect Friday's court in Saturday's summary, got:\n%s", sumSat)
 	}
 }
 

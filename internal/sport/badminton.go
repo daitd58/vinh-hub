@@ -1084,6 +1084,7 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 						m.state.DiemDanhMessageID = prevMsgID
 					}
 				}
+				m.state.SessionID = fmt.Sprintf("match-%s", dt)
 				m.state.MatchDay = d
 				m.state.MatchDate = dt
 			}
@@ -1621,6 +1622,7 @@ func (m *Manager) GetSummary(ctx context.Context) string {
 func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 	m.mu.Lock()
 	now := time.Now().In(m.cfg.Timezone)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
 	todayStr := now.Format("02/01/2006")
 	lowArgs := strings.ToLower(strings.TrimSpace(args))
 
@@ -1629,15 +1631,15 @@ func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 	prevParticipants := append([]Participant(nil), m.state.PreviousMatchParticipants...)
 
 	matchDateStr := m.state.MatchDate
-	currentInFuture := false
-	if matchDateStr != "" {
-		if t, err := time.ParseInLocation("02/01/2006", matchDateStr, m.cfg.Timezone); err == nil {
-			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
-			if t.After(today) {
-				currentInFuture = true
-			}
+	isAfterToday := func(dateStr string) bool {
+		if dateStr == "" {
+			return false
 		}
+		t, err := time.ParseInLocation("02/01/2006", dateStr, m.cfg.Timezone)
+		return err == nil && t.After(today)
 	}
+	currentInFuture := isAfterToday(matchDateStr)
+	prevInFuture := isAfterToday(prevDate)
 	m.mu.Unlock()
 
 	wantToday := strings.Contains(lowArgs, "hom nay") || strings.Contains(lowArgs, "hôm nay") ||
@@ -1650,13 +1652,23 @@ func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 		strings.Contains(lowArgs, "next") || strings.Contains(lowArgs, "tiep theo") || strings.Contains(lowArgs, "tiếp theo")
 
 	// If user explicitly asks for today / previous match
-	if wantToday && len(prevParticipants) > 0 {
-		return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+	if wantToday {
+		if matchDateStr == todayStr {
+			return m.formatActiveSummary(ctx)
+		}
+		if len(prevParticipants) > 0 && (prevDate == todayStr || strings.Contains(lowArgs, "prev") || strings.Contains(lowArgs, "truoc") || strings.Contains(lowArgs, "trước")) {
+			return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+		}
 	}
 
 	// If user explicitly asks for future match (e.g. *summary t7)
 	if wantFuture {
-		return m.formatActiveSummary(ctx)
+		if currentInFuture {
+			return m.formatActiveSummary(ctx)
+		}
+		if prevInFuture && len(prevParticipants) > 0 {
+			return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+		}
 	}
 
 	// Default (args == ""):
@@ -1665,6 +1677,12 @@ func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 		prevPart := m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
 		currPart := m.formatActiveSummary(ctx)
 		return fmt.Sprintf("%s\n---\n%s", prevPart, currPart)
+	}
+	// If active session is today AND future match is stored in PreviousMatch*, display both!
+	if matchDateStr == todayStr && prevInFuture && len(prevParticipants) > 0 && lowArgs == "" {
+		currPart := m.formatActiveSummary(ctx)
+		prevPart := m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+		return fmt.Sprintf("%s\n---\n%s", currPart, prevPart)
 	}
 
 	return m.formatActiveSummary(ctx)
@@ -1711,7 +1729,10 @@ func (m *Manager) formatPreviousMatchSummary(day, date string, participants []Pa
 	}
 
 	m.mu.Lock()
-	court := m.state.CourtBooked
+	court := ""
+	if m.state.MatchDate == date {
+		court = m.state.CourtBooked
+	}
 	m.mu.Unlock()
 	if court != "" && !strings.EqualFold(court, "Chưa có thông tin sân") {
 		sb.WriteString(fmt.Sprintf("• 🏟️ **Sân:** %s\n", court))
