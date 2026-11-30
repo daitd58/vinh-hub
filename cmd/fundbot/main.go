@@ -171,6 +171,32 @@ func main() {
 	}
 	defer mezonBot.Close()
 
+	// Wire Sport and VinhHub managers before Start() so OnReady -> syncClanMembers sees them immediately.
+	var sportMgr *sport.Manager
+	if cfg.Sport.Enabled {
+		sportMgr = sport.NewManager(sport.Config{
+			Enabled:       cfg.Sport.Enabled,
+			ClanID:        cfg.Sport.ClanID,
+			ChannelID:     cfg.Sport.ChannelID,
+			RoleID:        cfg.Sport.RoleID,
+			RoleName:      cfg.Sport.RoleName,
+			StatePath:     cfg.Sport.StatePath,
+			OpenAIKey:     cfg.Sport.OpenAIKey,
+			OpenAIBaseURL: cfg.Sport.OpenAIBaseURL,
+			OpenAIModel:   cfg.Sport.OpenAIModel,
+			GeminiKey:     cfg.Sport.GeminiKey,
+			PaymentQR:     cfg.Sport.PaymentQR,
+			AdminUserIDs:  cfg.Sport.AdminUserIDs,
+			Timezone:      cfg.Fund.Timezone,
+			Log:           logger,
+		}, mezonBot)
+		mezonBot.SetSportManager(sportMgr)
+	}
+
+	vinhHubMgr := vinhhub.NewManager(cfg.VinhHub.DefaultImage, cfg.VinhHub.StatePath, logger)
+	mezonBot.SetVinhHubManager(vinhHubMgr)
+	logger.Info("vinhhub manager initialized", "default_image", cfg.VinhHub.DefaultImage, "state_path", cfg.VinhHub.StatePath)
+
 	if err := mezonBot.Start(); err != nil {
 		logger.Error("mezon bot login failed", "err", err)
 		os.Exit(1)
@@ -207,26 +233,7 @@ func main() {
 	logger.Info("courier started", "interval", cfg.App.CourierInterval)
 
 	// Run Badminton & Sport Scheduler
-	if cfg.Sport.Enabled {
-		sportMgr := sport.NewManager(sport.Config{
-			Enabled:       cfg.Sport.Enabled,
-			ClanID:        cfg.Sport.ClanID,
-			ChannelID:     cfg.Sport.ChannelID,
-			RoleID:        cfg.Sport.RoleID,
-			RoleName:      cfg.Sport.RoleName,
-			StatePath:     cfg.Sport.StatePath,
-			OpenAIKey:     cfg.Sport.OpenAIKey,
-			OpenAIBaseURL: cfg.Sport.OpenAIBaseURL,
-			OpenAIModel:   cfg.Sport.OpenAIModel,
-			GeminiKey:     cfg.Sport.GeminiKey,
-			PaymentQR:     cfg.Sport.PaymentQR,
-			AdminUserIDs:  cfg.Sport.AdminUserIDs,
-			Timezone:      cfg.Fund.Timezone,
-			Log:           logger,
-		}, mezonBot)
-
-		mezonBot.SetSportManager(sportMgr)
-
+	if sportMgr != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -235,11 +242,6 @@ func main() {
 		logger.Info("badminton manager initialized and running",
 			"channel_id", cfg.Sport.ChannelID, "role", cfg.Sport.RoleName)
 	}
-
-	// Initialize VinhHub (Energy Hub) Manager
-	vinhHubMgr := vinhhub.NewManager(cfg.VinhHub.DefaultImage, cfg.VinhHub.StatePath, logger)
-	mezonBot.SetVinhHubManager(vinhHubMgr)
-	logger.Info("vinhhub manager initialized", "default_image", cfg.VinhHub.DefaultImage, "state_path", cfg.VinhHub.StatePath)
 
 	// Run Fund Stream
 	if cfg.Fund.NodeEndpoint != "" && cfg.Fund.Wallet != "" {

@@ -1812,6 +1812,21 @@ func TestSessions_LegacyMigrationAndMultiSessionIndependence(t *testing.T) {
 	if _, err := mgr.CancelMatch(context.Background(), "admin1", "admin", "20/12/2099"); err == nil {
 		t.Errorf("expected error when canceling nonexistent session date")
 	}
+
+	// Vietnamese Unicode boundary: "thứ tư" must parse Wednesday even with trailing 'ư'
+	wedBase := time.Date(2026, 11, 23, 9, 0, 0, 0, loc) // Monday
+	dWed, dtWed, tmWed, _, specWed, _ := ParseMatchSchedule("thứ tư 19:30", wedBase, loc)
+	if !specWed || dWed != "Thứ Tư" || dtWed != "25/11/2026" || tmWed != "19:30" {
+		t.Errorf("expected 'thứ tư 19:30' -> Thứ Tư 25/11/2026 19:30, got day=%s date=%s tm=%s spec=%v", dWed, dtWed, tmWed, specWed)
+	}
+
+	// inferCourtFallback must ignore Vietnamese range fillers like "đến" or "nhé"
+	if got := inferCourtFallback("hom nay 19:00 đến 21:00 nhé"); got != "" {
+		t.Errorf("expected empty fallback court for time range phrase, got %q", got)
+	}
+	if got := inferCourtFallback("hom nay 19:00 ở Minh Hải nhé"); got != "Sân Minh Hải" {
+		t.Errorf("expected 'Sân Minh Hải', got %q", got)
+	}
 }
 
 

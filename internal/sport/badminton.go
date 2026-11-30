@@ -1169,7 +1169,7 @@ func ParseMatchSchedule(input string, now time.Time, loc *time.Location) (matchD
 		for _, dm := range matchers {
 			matched := false
 			for _, pat := range dm.patterns {
-				rePat := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(pat) + `\b`)
+				rePat := regexp.MustCompile(`(?i)(?:^|[\s,.;:!?()\[\]\-])` + regexp.QuoteMeta(pat) + `(?:$|[\s,.;:!?()\[\]\-])`)
 				if rePat.MatchString(low) {
 					matched = true
 					break
@@ -1377,9 +1377,9 @@ func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, ma
 }
 
 var (
-	reConfirmDateStrip = regexp.MustCompile(`(?i)\b(?:\d{1,2}/\d{1,2}(?:/\d{4})?|hôm nay|hom nay|tối nay|toi nay|chiều nay|chieu nay|ngày mai|ngay mai|mai|ngày kia|ngay kia|mốt|mot|thứ hai|thu hai|thứ ba|thu ba|thứ tư|thu tu|thứ năm|thu nam|thứ sáu|thu sau|thứ bảy|thu bay|chủ nhật|chu nhat|thứ\s*[2-7]|thu\s*[2-7]|t[2-7]|cn)\b`)
-	reConfirmTimeStrip = regexp.MustCompile(`(?i)\b(?:1\d|2[0-3]|0?\d)(?::[0-5]\d|h(?:[0-5]\d)?)\b`)
-	reConfirmFiller    = regexp.MustCompile(`(?i)\b(?:khung\s*giờ|khung\s*gio|lúc|luc|tại|tai|vào|vao|giờ|gio|nhé|nhe|nha|nhá)\b`)
+	reConfirmDateStrip = regexp.MustCompile(`(?i)(?:^|[\s,.;:!?()\[\]\-])(?:\d{1,2}/\d{1,2}(?:/\d{4})?|hôm nay|hom nay|tối nay|toi nay|chiều nay|chieu nay|ngày mai|ngay mai|mai|ngày kia|ngay kia|mốt|mot|thứ hai|thu hai|thứ ba|thu ba|thứ tư|thu tu|thứ năm|thu nam|thứ sáu|thu sau|thứ bảy|thu bay|chủ nhật|chu nhat|thứ\s*[2-7]|thu\s*[2-7]|t[2-7]|cn)(?:$|[\s,.;:!?()\[\]\-])`)
+	reConfirmTimeStrip = regexp.MustCompile(`(?i)(?:^|[\s,.;:!?()\[\]\-])(?:1\d|2[0-3]|0?\d)(?::[0-5]\d|h(?:[0-5]\d)?)(?:$|[\s,.;:!?()\[\]\-])`)
+	reConfirmFiller    = regexp.MustCompile(`(?i)(?:^|[\s,.;:!?()\[\]\-])(?:khung\s*giờ|khung\s*gio|lúc|luc|tại|tai|vào|vao|giờ|gio|đến|den|ở|nhé|nhe|nha|nhá)(?:$|[\s,.;:!?()\[\]\-])`)
 )
 
 // inferCourtFallback extracts a trailing court name (e.g. "Minh Hải", "KT1") when admin omits the "sân" keyword.
@@ -1388,9 +1388,16 @@ func inferCourtFallback(args string) string {
 	if s == "" || strings.Contains(s, "?") {
 		return ""
 	}
-	s = reConfirmDateStrip.ReplaceAllString(s, " ")
-	s = reConfirmTimeStrip.ReplaceAllString(s, " ")
-	s = reConfirmFiller.ReplaceAllString(s, " ")
+	// Repeat stripping until convergence so adjacent tokens sharing a single space are all removed cleanly.
+	for _, re := range []*regexp.Regexp{reConfirmDateStrip, reConfirmTimeStrip, reConfirmFiller} {
+		for {
+			next := re.ReplaceAllString(s, " ")
+			if next == s {
+				break
+			}
+			s = next
+		}
+	}
 	s = strings.Trim(s, " ,.;:-()[]")
 	s = strings.Join(strings.Fields(s), " ")
 	if s == "" || len([]rune(s)) > 50 {
@@ -1602,7 +1609,7 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string, args
 	if target == nil {
 		if s := m.state.Sessions[todayStr]; s != nil && s.Confirmed {
 			target = s
-		} else if s := m.state.Sessions[m.state.MatchDate]; s != nil {
+		} else if s := m.state.Sessions[m.state.MatchDate]; s != nil && s.Confirmed {
 			target = s
 		} else {
 			sorted := m.sortedSessionsLocked()
@@ -1611,6 +1618,9 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string, args
 					target = sorted[i]
 					break
 				}
+			}
+			if target == nil && m.state.MatchDate != "" {
+				target = m.state.Sessions[m.state.MatchDate]
 			}
 		}
 	}

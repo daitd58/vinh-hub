@@ -1161,6 +1161,31 @@ func formatBillTitle(bill *sport.BillSession) string {
 	return title + fmt.Sprintf("]** • **Mã: %s**", billCode)
 }
 
+func (b *Bot) buildQRAttachments(sportMgr *sport.Manager) []mezon.Attachment {
+	if sportMgr == nil {
+		return nil
+	}
+	qrURL := sportMgr.GetPaymentQR()
+	signedQRURL := qrURL
+	if b.client != nil {
+		if s, err := vinhhub.SignCDNURL(b.client, qrURL); err == nil && s != "" {
+			signedQRURL = s
+		}
+	}
+	if signedQRURL == "" {
+		return nil
+	}
+	return []mezon.Attachment{
+		{
+			Filename: "",
+			Filetype: "image/png",
+			URL:      signedQRURL,
+			Width:    947,
+			Height:   2048,
+		},
+	}
+}
+
 func (b *Bot) sendBillMessage(m *mezon.ChannelMessage, sportMgr *sport.Manager, bill *sport.BillSession, headerText string) {
 	billCode := bill.BillCode
 	if billCode == "" {
@@ -1196,25 +1221,9 @@ func (b *Bot) sendBillMessage(m *mezon.ChannelMessage, sportMgr *sport.Manager, 
 	sb.WriteString(fmt.Sprintf("\n📝 **Nội dung chuyển khoản:** `%s` (Ví dụ: `%s dai.trinhduc`)\n", syntaxExample, billCode))
 	sb.WriteString(fmt.Sprintf("👉 Mọi người quét mã QR bên dưới để thanh toán nhé!\n*(React :checked: hoặc :check: vào tin nhắn này hoặc gõ `*paid %s` sau khi đã chuyển khoản)* 🏸🔥", bill.ID))
 
-	qrURL := sportMgr.GetPaymentQR()
-	signedQRURL := qrURL
-	if b.client != nil {
-		if s, err := vinhhub.SignCDNURL(b.client, qrURL); err == nil && s != "" {
-			signedQRURL = s
-		}
-	}
-
-	opts := &mezon.SendOptions{Mentions: mentions}
-	if signedQRURL != "" {
-		opts.Attachments = []mezon.Attachment{
-			{
-				Filename: "",
-				Filetype: "image/png",
-				URL:      signedQRURL,
-				Width:    947,
-				Height:   2048,
-			},
-		}
+	opts := &mezon.SendOptions{
+		Mentions:    mentions,
+		Attachments: b.buildQRAttachments(sportMgr),
 	}
 
 	sentMsgID, err := b.replyWithOptionsGetID(m, sb.String(), opts)
@@ -1596,28 +1605,9 @@ func (b *Bot) handleUnpaidCommand(m *mezon.ChannelMessage, rawText string) {
 	sb.WriteString(fmt.Sprintf("📝 **Nội dung chuyển khoản:** `%s` (Ví dụ: `%s dai.trinhduc`)\n", syntaxExample, code))
 	sb.WriteString("👉 Mọi người vui lòng quét mã QR bên dưới để thanh toán sớm nhé! 🔥")
 
-	qrURL := sportMgr.GetPaymentQR()
-	signedQRURL := qrURL
-	if b.client != nil {
-		if s, err := vinhhub.SignCDNURL(b.client, qrURL); err == nil && s != "" {
-			signedQRURL = s
-		}
-	}
-
 	opts := &mezon.SendOptions{
-		Mentions: mentions,
-	}
-
-	if signedQRURL != "" {
-		opts.Attachments = []mezon.Attachment{
-			{
-				Filename: "",
-				Filetype: "image/png",
-				URL:      signedQRURL,
-				Width:    947,
-				Height:   2048,
-			},
-		}
+		Mentions:    mentions,
+		Attachments: b.buildQRAttachments(sportMgr),
 	}
 
 	if err := b.replyWithOptions(m, sb.String(), opts); err != nil {
