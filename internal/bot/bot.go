@@ -420,14 +420,17 @@ func (b *Bot) handleMessageReaction(ev *api.MessageReaction) {
 
 	msgID := strconv.FormatInt(ev.MessageId, 10)
 	senderName := ev.SenderName
-	if sportMgr != nil {
-		senderName = sportMgr.ResolveDisplayName(senderID, senderName)
-	} else if senderName == "" {
+	if senderName == "" && b.client != nil && b.client.Users != nil {
 		if u, err := b.client.Users.Fetch(senderID); err == nil && u != nil && u.Username != "" {
 			senderName = u.Username
-		} else {
-			senderName = senderID
+			sportMgr.RegisterUser(senderID, u.Username, "", u.DisplayName)
 		}
+	}
+	resolved := sportMgr.ResolveDisplayName(senderID, senderName)
+	if resolved != "" {
+		senderName = resolved
+	} else if senderName == "" {
+		senderName = senderID
 	}
 
 	emojiVal := ev.Emoji
@@ -456,8 +459,8 @@ func (b *Bot) handleMessageReaction(ev *api.MessageReaction) {
 					b.logger().Info("marked user as paid via reaction", "user", item.Username, "emoji", emojiVal, "bill_date", bill.MatchDate, "msg_id", msgID)
 				}
 			} else {
-				if _, _, err := sportMgr.MarkUnpaidOnBill(msgID, []string{senderName}); err == nil {
-					b.logger().Info("unmarked user paid via reaction removal", "user", senderName, "emoji", emojiVal, "msg_id", msgID)
+				if item, _, ok := sportMgr.MarkUnpaidByUserIDOrNameOnBill(msgID, senderID, senderName); ok {
+					b.logger().Info("unmarked user paid via reaction removal", "user", item.Username, "emoji", emojiVal, "msg_id", msgID)
 				}
 			}
 			return
@@ -565,6 +568,16 @@ func (b *Bot) SendToThread(ctx context.Context, channelID, threadID, text string
 	return fmt.Errorf("neither thread nor channel destination is available")
 }
 
+// matchesCmd checks whether normalized cmd equals one of the commands or starts with "<command> ".
+func matchesCmd(cmd string, names ...string) bool {
+	for _, name := range names {
+		if cmd == name || strings.HasPrefix(cmd, name+" ") {
+			return true
+		}
+	}
+	return false
+}
+
 // handleMessage inspects inbound messages for commands like *quy.
 func (b *Bot) handleMessage(m *mezon.ChannelMessage) {
 	if m == nil || m.SenderID == b.cfg.BotID {
@@ -612,22 +625,18 @@ func (b *Bot) handleMessage(m *mezon.ChannelMessage) {
 	case cmd == "*delete vinhhub" || cmd == "!delete vinhhub" || cmd == "/delete vinhhub" ||
 		cmd == "*vinhhub delete" || cmd == "!vinhhub delete" || cmd == "/vinhhub delete":
 		b.handleDeleteVinhHubCommand(m)
-	case cmd == "*diemdanh" || cmd == "*vinhhub diemdanh" || strings.HasPrefix(cmd, "*diemdanh ") || strings.HasPrefix(cmd, "!diemdanh") || strings.HasPrefix(cmd, "/diemdanh"):
+	case matchesCmd(cmd, "*diemdanh", "!diemdanh", "/diemdanh", "*vinhhub diemdanh", "!vinhhub diemdanh", "/vinhhub diemdanh"):
 		b.handleDiemDanhCommand(m, text)
-	case cmd == "*confirm" || strings.HasPrefix(cmd, "*confirm ") || cmd == "!confirm" || strings.HasPrefix(cmd, "!confirm ") || cmd == "/confirm" || strings.HasPrefix(cmd, "/confirm ") ||
-		cmd == "*chotlich" || strings.HasPrefix(cmd, "*chotlich ") || cmd == "!chotlich" || strings.HasPrefix(cmd, "!chotlich ") || cmd == "/chotlich" || strings.HasPrefix(cmd, "/chotlich ") ||
-		cmd == "*chot" || strings.HasPrefix(cmd, "*chot ") || cmd == "!chot" || strings.HasPrefix(cmd, "!chot ") || cmd == "/chot" || strings.HasPrefix(cmd, "/chot ") ||
-		cmd == "*doilich" || strings.HasPrefix(cmd, "*doilich ") || cmd == "!doilich" || strings.HasPrefix(cmd, "!doilich ") || cmd == "/doilich" || strings.HasPrefix(cmd, "/doilich "):
+	case matchesCmd(cmd, "*confirm", "!confirm", "/confirm", "*chotlich", "!chotlich", "/chotlich", "*chot", "!chot", "/chot", "*doilich", "!doilich", "/doilich"):
 		b.handleConfirmCommand(m, text)
 	case cmd == "*huylich" || cmd == "!huylich" || cmd == "/huylich" ||
 		cmd == "*cancel" || cmd == "!cancel" || cmd == "/cancel" ||
 		cmd == "*huy" || cmd == "!huy" || cmd == "/huy":
 		b.handleCancelCommand(m)
-	case cmd == "*nhaclich" || cmd == "*vinhhub nhaclich":
+	case cmd == "*nhaclich" || cmd == "!nhaclich" || cmd == "/nhaclich" ||
+		cmd == "*vinhhub nhaclich" || cmd == "!vinhhub nhaclich" || cmd == "/vinhhub nhaclich":
 		b.handleNhacLichCommand(m)
-	case cmd == "*summary" || cmd == "*vinhhub summary" ||
-		strings.HasPrefix(cmd, "*summary ") || strings.HasPrefix(cmd, "!summary ") || strings.HasPrefix(cmd, "/summary ") ||
-		strings.HasPrefix(cmd, "*vinhhub summary ") || strings.HasPrefix(cmd, "!vinhhub summary ") || strings.HasPrefix(cmd, "/vinhhub summary "):
+	case matchesCmd(cmd, "*summary", "!summary", "/summary", "*vinhhub summary", "!vinhhub summary", "/vinhhub summary"):
 		b.handleSummaryCommand(m, text)
 	case strings.HasPrefix(cmd, "*split") || strings.HasPrefix(cmd, "!split") || strings.HasPrefix(cmd, "/split"):
 		b.handleSplitCommand(m, text)

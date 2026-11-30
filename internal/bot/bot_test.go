@@ -383,3 +383,18 @@ func TestHandleCountdownCommands(t *testing.T) {
 		b.handleMessage(msg)
 	}
 }
+
+func TestMatchesCmd(t *testing.T) {
+	if !matchesCmd("!summary", "*summary", "!summary", "/summary") {
+		t.Errorf("expected !summary to match")
+	}
+	if !matchesCmd("/summary t7", "*summary", "!summary", "/summary") {
+		t.Errorf("expected '/summary t7' to match")
+	}
+	if matchesCmd("!diemdanhxyz", "*diemdanh", "!diemdanh", "/diemdanh") {
+		t.Errorf("expected !diemdanhxyz NOT to match !diemdanh")
+	}
+	if !matchesCmd("*vinhhub diemdanh t7", "*diemdanh", "*vinhhub diemdanh") {
+		t.Errorf("expected '*vinhhub diemdanh t7' to match")
+	}
+}

@@ -104,7 +104,8 @@ type AttendanceState struct {
 	ReactionsGoing             map[string]string      `json:"reactions_going"`     // userID -> username (:cong1:)
 	ReactionsNotGoing          map[string]string      `json:"reactions_not_going"` // userID -> username (:tru1:)
 	GoingParticipants          map[string]Participant `json:"going_participants,omitempty"`
-	PreviousMatchParticipants []Participant          `json:"previous_match_participants,omitempty"`
+	PreviousMatchParticipants  []Participant          `json:"previous_match_participants,omitempty"`
+	PreviousReactionsNotGoing  map[string]string      `json:"previous_reactions_not_going,omitempty"`
 	PreviousMatchDay           string                 `json:"previous_match_day,omitempty"`
 	PreviousMatchDate          string                 `json:"previous_match_date,omitempty"`
 	PreviousDiemDanhMessageID  string                 `json:"previous_diemdanh_message_id,omitempty"`
@@ -264,6 +265,9 @@ func (m *Manager) loadState() {
 			if s.GoingParticipants == nil {
 				s.GoingParticipants = make(map[string]Participant)
 			}
+			if s.PreviousReactionsNotGoing == nil {
+				s.PreviousReactionsNotGoing = make(map[string]string)
+			}
 			if s.MatchHistory == nil {
 				s.MatchHistory = make([]MatchRecord, 0)
 			}
@@ -333,6 +337,9 @@ func (m *Manager) loadState() {
 				for uid, uname := range s.ReactionsNotGoing {
 					s.ReactionsNotGoing[uid] = m.registry.ResolveDisplayName(uid, uname)
 				}
+				for uid, uname := range s.PreviousReactionsNotGoing {
+					s.PreviousReactionsNotGoing[uid] = m.registry.ResolveDisplayName(uid, uname)
+				}
 				for uid, p := range s.GoingParticipants {
 					p.Username = m.registry.ResolveDisplayName(p.UserID, p.Username)
 					p.DisplayName = m.registry.ResolveDisplayName(p.UserID, p.DisplayName)
@@ -369,12 +376,13 @@ func (m *Manager) loadState() {
 		}
 	}
 	m.state = AttendanceState{
-		ReactionsGoing:    make(map[string]string),
-		ReactionsNotGoing: make(map[string]string),
-		GoingParticipants: make(map[string]Participant),
-		BillHistory:       make([]BillSession, 0),
-		MatchHistory:      make([]MatchRecord, 0),
-		NextBillNumber:    1,
+		ReactionsGoing:            make(map[string]string),
+		ReactionsNotGoing:         make(map[string]string),
+		GoingParticipants:         make(map[string]Participant),
+		PreviousReactionsNotGoing: make(map[string]string),
+		BillHistory:               make([]BillSession, 0),
+		MatchHistory:              make([]MatchRecord, 0),
+		NextBillNumber:            1,
 	}
 }
 
@@ -485,6 +493,10 @@ func computeUpdatedSlots(existingSlots int, exists bool, count int) int {
 }
 
 func (m *Manager) recordReactionOnPreviousLocked(userID, displayName string, isGoing, isNotGoing, isRemove bool, count int) int {
+	if m.state.PreviousReactionsNotGoing == nil {
+		m.state.PreviousReactionsNotGoing = make(map[string]string)
+	}
+
 	slots := 0
 	idx := -1
 	for i, p := range m.state.PreviousMatchParticipants {
@@ -494,16 +506,26 @@ func (m *Manager) recordReactionOnPreviousLocked(userID, displayName string, isG
 		}
 	}
 
-	if isRemove || isNotGoing {
-		if isGoing || isNotGoing {
-			if idx >= 0 {
-				m.state.PreviousMatchParticipants = append(
-					m.state.PreviousMatchParticipants[:idx],
-					m.state.PreviousMatchParticipants[idx+1:]...,
-				)
-			}
+	if isRemove {
+		if isGoing && idx >= 0 {
+			m.state.PreviousMatchParticipants = append(
+				m.state.PreviousMatchParticipants[:idx],
+				m.state.PreviousMatchParticipants[idx+1:]...,
+			)
 		}
+		if isNotGoing {
+			delete(m.state.PreviousReactionsNotGoing, userID)
+		}
+	} else if isNotGoing {
+		if idx >= 0 {
+			m.state.PreviousMatchParticipants = append(
+				m.state.PreviousMatchParticipants[:idx],
+				m.state.PreviousMatchParticipants[idx+1:]...,
+			)
+		}
+		m.state.PreviousReactionsNotGoing[userID] = displayName
 	} else if isGoing {
+		delete(m.state.PreviousReactionsNotGoing, userID)
 		if idx >= 0 {
 			slots = computeUpdatedSlots(m.state.PreviousMatchParticipants[idx].Slots, true, count)
 			m.state.PreviousMatchParticipants[idx].Username = displayName
@@ -523,13 +545,32 @@ func (m *Manager) recordReactionOnPreviousLocked(userID, displayName string, isG
 		})
 	}
 
-	// Keep MatchHistory entry for PreviousMatchDate in sync if present
+	// Keep MatchHistory entry for PreviousMatchDate in sync (and create one if missed due to 0 initial reactions)
 	if m.state.PreviousMatchDate != "" {
+		absentees := make([]string, 0, len(m.state.PreviousReactionsNotGoing))
+		for _, uname := range m.state.PreviousReactionsNotGoing {
+			absentees = append(absentees, uname)
+		}
+		sort.Strings(absentees)
+
+		foundHistory := false
 		for i := range m.state.MatchHistory {
 			if m.state.MatchHistory[i].MatchDate == m.state.PreviousMatchDate {
 				m.state.MatchHistory[i].Attendees = append([]Participant(nil), m.state.PreviousMatchParticipants...)
+				m.state.MatchHistory[i].Absentees = absentees
+				foundHistory = true
 				break
 			}
+		}
+		if !foundHistory && (len(m.state.PreviousMatchParticipants) > 0 || len(absentees) > 0) {
+			m.state.MatchHistory = append(m.state.MatchHistory, MatchRecord{
+				SessionID:   "match-" + m.state.PreviousMatchDate,
+				MatchDay:    m.state.PreviousMatchDay,
+				MatchDate:   m.state.PreviousMatchDate,
+				Attendees:   append([]Participant(nil), m.state.PreviousMatchParticipants...),
+				Absentees:   absentees,
+				CompletedAt: time.Now().In(m.cfg.Timezone),
+			})
 		}
 	}
 
@@ -679,19 +720,19 @@ func (m *Manager) tick(ctx context.Context, now time.Time) {
 
 func parseHourMin(s string) (hour int, min int, ok bool) {
 	s = strings.TrimSpace(s)
-	reColon := regexp.MustCompile(`\b(1[2-9]|2[0-2]):([0-5][0-9])\b`)
+	reColon := regexp.MustCompile(`\b([01]?\d|2[0-3]):([0-5][0-9])\b`)
 	if m := reColon.FindStringSubmatch(s); len(m) == 3 {
 		h, _ := strconv.Atoi(m[1])
 		mn, _ := strconv.Atoi(m[2])
 		return h, mn, true
 	}
-	reHM := regexp.MustCompile(`\b(1[2-9]|2[0-2])h([0-5][0-9])\b`)
+	reHM := regexp.MustCompile(`\b(1[0-9]|2[0-3])h([0-5][0-9])\b`)
 	if m := reHM.FindStringSubmatch(s); len(m) == 3 {
 		h, _ := strconv.Atoi(m[1])
 		mn, _ := strconv.Atoi(m[2])
 		return h, mn, true
 	}
-	reH := regexp.MustCompile(`\b(1[2-9]|2[0-2])h\b`)
+	reH := regexp.MustCompile(`\b(1[0-9]|2[0-3])h\b`)
 	if m := reH.FindStringSubmatch(s); len(m) == 2 {
 		h, _ := strconv.Atoi(m[1])
 		return h, 0, true
@@ -727,8 +768,8 @@ func ParseMatchSchedule(input string, now time.Time, loc *time.Location) (matchD
 
 	// 1. Parse Court info if specified (e.g. "Sân KT1 (đối diện Bệnh viện Mắt Sài Gòn)", "san 3", "sân số 2", "sân ĐH Vinh")
 	reCourt := regexp.MustCompile(`(?i)\b(?:sân|san)\b\s*([^,;]+(?:\([^)]*\)[^,;]*)?)`)
-	reCourtTimeStrip := regexp.MustCompile(`(?i)\s+(?:lúc|luc|khung\s*giờ|khung\s*gio)?\s*\b\d{1,2}(?:[:h]\d{0,2})?.*$`)
-	reCourtDateStrip := regexp.MustCompile(`(?i)\s+\b(?:hôm nay|hom nay|tối nay|toi nay|ngày mai|ngay mai|mai|t[2-7]|cn)\b.*$`)
+	reCourtTimeStrip := regexp.MustCompile(`(?i)\s+(?:(?:lúc|luc|khung\s*giờ|khung\s*gio)\b.*|\b\d{1,2}(?::[0-5]\d|h\d{0,2})\b.*)$`)
+	reCourtDateStrip := regexp.MustCompile(`(?i)\s+\b(?:hôm nay|hom nay|tối nay|toi nay|chiều nay|chieu nay|ngày mai|ngay mai|mai|ngày kia|ngay kia|mốt|mot|t[2-7]|cn)\b.*$`)
 
 	if m := reCourt.FindStringSubmatch(input); len(m) >= 2 {
 		courtVal := strings.TrimSpace(m[1])
@@ -754,26 +795,36 @@ func ParseMatchSchedule(input string, now time.Time, loc *time.Location) (matchD
 		d, _ := strconv.Atoi(m[1])
 		mo, _ := strconv.Atoi(m[2])
 		y := now.Year()
-		if len(m) > 3 && m[3] != "" {
+		explicitYear := len(m) > 3 && m[3] != ""
+		if explicitYear {
 			y, _ = strconv.Atoi(m[3])
 		}
-		targetDate = time.Date(y, time.Month(mo), d, 0, 0, 0, 0, loc)
-		dateSpecified = true
+		candidate := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, loc)
+		if candidate.Day() == d && int(candidate.Month()) == mo {
+			// Roll Dec -> Jan forward by 1 year when year isn't explicitly given and date is far in past
+			if !explicitYear && now.Sub(candidate) > 180*24*time.Hour {
+				nextYearCandidate := time.Date(y+1, time.Month(mo), d, 0, 0, 0, 0, loc)
+				if nextYearCandidate.Day() == d && int(nextYearCandidate.Month()) == mo {
+					candidate = nextYearCandidate
+				}
+			}
+			targetDate = candidate
+			dateSpecified = true
+		}
 	}
 
-	// Check relative date keywords
+	// Check relative date keywords using word boundaries so e.g. "gmail"/"motion" don't falsely match.
 	if !dateSpecified {
-		if strings.Contains(low, "hom nay") || strings.Contains(low, "hôm nay") ||
-			strings.Contains(low, "toi nay") || strings.Contains(low, "tối nay") ||
-			strings.Contains(low, "chieu nay") || strings.Contains(low, "chiều nay") {
+		reToday := regexp.MustCompile(`(?i)\b(?:hom nay|hôm nay|toi nay|tối nay|chieu nay|chiều nay)\b`)
+		reTomorrow := regexp.MustCompile(`(?i)\b(?:ngay mai|ngày mai|mai)\b`)
+		reDayAfter := regexp.MustCompile(`(?i)\b(?:ngay kia|ngày kia|mốt|mot)\b`)
+		if reToday.MatchString(low) {
 			targetDate = now
 			dateSpecified = true
-		} else if strings.Contains(low, "ngay mai") || strings.Contains(low, "ngày mai") ||
-			strings.Contains(low, "mai") {
+		} else if reTomorrow.MatchString(low) {
 			targetDate = now.AddDate(0, 0, 1)
 			dateSpecified = true
-		} else if strings.Contains(low, "ngay kia") || strings.Contains(low, "ngày kia") ||
-			strings.Contains(low, "mốt") || strings.Contains(low, "mot") {
+		} else if reDayAfter.MatchString(low) {
 			targetDate = now.AddDate(0, 0, 2)
 			dateSpecified = true
 		}
@@ -867,10 +918,14 @@ func NextMatchInfo(now time.Time) (matchDay, matchDate, matchTime string) {
 		matchDay = "Thứ Bảy"
 		mTime = "14:00"
 	default:
-		// Mặc định ngày mai
+		// Mặc định ngày mai với đúng tên Thứ trong tuần
 		targetTime = now.AddDate(0, 0, 1)
-		matchDay = "ngày mai"
-		mTime = "19:00 - 19:30"
+		matchDay = DayOfWeekVietnamese(targetTime.Weekday())
+		if targetTime.Weekday() == time.Saturday {
+			mTime = "14:00"
+		} else {
+			mTime = "19:00 - 19:30"
+		}
 	}
 
 	matchDate = targetTime.Format("02/01/2006")
@@ -948,9 +1003,15 @@ func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, ma
 			return prev[i].Username < prev[j].Username
 		})
 		m.state.PreviousMatchParticipants = prev
+		m.state.PreviousReactionsNotGoing = make(map[string]string, len(m.state.ReactionsNotGoing))
+		for uid, uname := range m.state.ReactionsNotGoing {
+			m.state.PreviousReactionsNotGoing[uid] = uname
+		}
 		m.state.PreviousMatchDate = m.state.MatchDate
 		m.state.PreviousMatchDay = m.state.MatchDay
 		m.state.PreviousDiemDanhMessageID = m.state.DiemDanhMessageID
+	} else if m.state.MatchDate != "" && m.state.MatchDate != matchDate {
+		m.state.PreviousReactionsNotGoing = make(map[string]string)
 	}
 
 	// Archive completed match into MatchHistory
@@ -1070,12 +1131,17 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 					prevMsgID := m.state.PreviousDiemDanhMessageID
 
 					m.state.PreviousMatchParticipants = currentAsPrev
+					m.state.PreviousReactionsNotGoing = make(map[string]string, len(m.state.ReactionsNotGoing))
+					for uid, uname := range m.state.ReactionsNotGoing {
+						m.state.PreviousReactionsNotGoing[uid] = uname
+					}
 					m.state.PreviousMatchDay = m.state.MatchDay
 					m.state.PreviousMatchDate = m.state.MatchDate
 					m.state.PreviousDiemDanhMessageID = m.state.DiemDanhMessageID
 
 					m.state.GoingParticipants = make(map[string]Participant)
 					m.state.ReactionsGoing = make(map[string]string)
+					m.state.ReactionsNotGoing = make(map[string]string)
 					for _, p := range prevParticipants {
 						m.state.GoingParticipants[p.UserID] = p
 						m.state.ReactionsGoing[p.UserID] = p.Username
@@ -1181,8 +1247,6 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string) (str
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	day := m.state.MatchDay
 	date := m.state.MatchDate
 
@@ -1191,6 +1255,7 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string) (str
 	m.state.ConfirmedAt = nil
 	m.state.CourtBooked = ""
 	m.saveStateLocked()
+	m.mu.Unlock()
 
 	tag := "@" + m.cfg.RoleName
 	msg := fmt.Sprintf(
@@ -1210,13 +1275,19 @@ func (m *Manager) TriggerReminder(ctx context.Context, now time.Time) error {
 	m.mu.Lock()
 	confirmed := m.state.Confirmed
 	mTime := m.state.MatchTime
+	mDay := m.state.MatchDay
 	m.mu.Unlock()
 
-	var detectedTime string
-	var foundTime bool
+	detectedTime := mTime
+	foundTime := false
 	if confirmed && mTime != "" {
-		detectedTime = mTime
 		foundTime = true
+	} else if detectedTime == "" {
+		if mDay == "Thứ Bảy" {
+			detectedTime = "14:00"
+		} else {
+			detectedTime = "19:00 - 19:30"
+		}
 	}
 
 	return m.TriggerReminderWithTime(ctx, now, detectedTime, foundTime)
@@ -1734,7 +1805,24 @@ func (m *Manager) formatPreviousMatchSummary(day, date string, participants []Pa
 	if m.state.MatchDate == date {
 		court = m.state.CourtBooked
 	}
+	var notGoing []string
+	if m.state.PreviousMatchDate == date {
+		for uid, uname := range m.state.PreviousReactionsNotGoing {
+			disp := m.ResolveDisplayName(uid, uname)
+			if disp == "" {
+				disp = uname
+			}
+			if disp == "" {
+				disp = uid
+			}
+			notGoing = append(notGoing, disp)
+		}
+	}
 	m.mu.Unlock()
+	sort.Strings(notGoing)
+	if len(notGoing) > 0 {
+		sb.WriteString(fmt.Sprintf("• ❌ **Vắng mặt (%d người):** %s\n", len(notGoing), strings.Join(notGoing, ", ")))
+	}
 	if court != "" && !strings.EqualFold(court, "Chưa có thông tin sân") {
 		sb.WriteString(fmt.Sprintf("• 🏟️ **Sân:** %s\n", court))
 	}
@@ -1875,6 +1963,35 @@ func (m *Manager) GetParticipantsForMoney() (matchDay string, matchDate string, 
 	}
 
 	return m.state.MatchDay, m.state.MatchDate, nil
+}
+
+// resolveCustomBillMatch picks the target match day/date when custom @user participants are passed.
+// Prefers the active MatchDate if it is today or already past (including after a ConfirmMatch swap);
+// only falls back to PreviousMatchDate when the active MatchDate is strictly in the future.
+func (m *Manager) resolveCustomBillMatch() (string, string) {
+	now := time.Now().In(m.cfg.Timezone)
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	activeInFuture := false
+	if m.state.MatchDate != "" {
+		if t, err := time.ParseInLocation("02/01/2006", m.state.MatchDate, m.cfg.Timezone); err == nil {
+			activeInFuture = t.After(todayStart)
+		}
+	}
+
+	if activeInFuture && m.state.PreviousMatchDate != "" {
+		return m.state.PreviousMatchDay, m.state.PreviousMatchDate
+	}
+	if m.state.MatchDate != "" {
+		return m.state.MatchDay, m.state.MatchDate
+	}
+	if m.state.PreviousMatchDate != "" {
+		return m.state.PreviousMatchDay, m.state.PreviousMatchDate
+	}
+	return DayOfWeekVietnamese(now.Weekday()), now.Format("02/01/2006")
 }
 
 // ParseMoneyAmount parses strings like "45k", "45K", "45000", "45.000", "45" into integer VND amount.
@@ -2148,17 +2265,7 @@ func (m *Manager) CreateSplitBill(expr string, customParticipants ...Participant
 
 	if len(customParticipants) > 0 {
 		participants = customParticipants
-		if m.state.PreviousMatchDate != "" {
-			matchDay = m.state.PreviousMatchDay
-			matchDate = m.state.PreviousMatchDate
-		} else if m.state.MatchDate != "" {
-			matchDay = m.state.MatchDay
-			matchDate = m.state.MatchDate
-		} else {
-			now := time.Now().In(m.cfg.Timezone)
-			matchDay = DayOfWeekVietnamese(now.Weekday())
-			matchDate = now.Format("02/01/2006")
-		}
+		matchDay, matchDate = m.resolveCustomBillMatch()
 	} else {
 		matchDay, matchDate, participants = m.GetParticipantsForMoney()
 		if len(participants) == 0 {
@@ -2238,17 +2345,7 @@ func (m *Manager) CreateMoneyBill(unitAmount int, customParticipants ...Particip
 
 	if len(customParticipants) > 0 {
 		participants = customParticipants
-		if m.state.PreviousMatchDate != "" {
-			matchDay = m.state.PreviousMatchDay
-			matchDate = m.state.PreviousMatchDate
-		} else if m.state.MatchDate != "" {
-			matchDay = m.state.MatchDay
-			matchDate = m.state.MatchDate
-		} else {
-			now := time.Now().In(m.cfg.Timezone)
-			matchDay = DayOfWeekVietnamese(now.Weekday())
-			matchDate = now.Format("02/01/2006")
-		}
+		matchDay, matchDate = m.resolveCustomBillMatch()
 	} else {
 		matchDay, matchDate, participants = m.GetParticipantsForMoney()
 		if len(participants) == 0 {
@@ -2451,37 +2548,44 @@ func (m *Manager) IsCurrentBillMessage(msgID string) bool {
 	return false
 }
 
-// MarkPaidByUserIDOrNameOnBill marks a user as paid on a specific bill (identified by msgID) or current bill.
-func (m *Manager) MarkPaidByUserIDOrNameOnBill(msgID, userID, username string) (*BillItem, *BillSession, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var targetBill *BillSession
+func (m *Manager) findBillByMessageIDLocked(msgID string) *BillSession {
 	if msgID != "" {
 		if m.state.CurrentBill != nil && m.state.CurrentBill.MessageID == msgID {
-			targetBill = m.state.CurrentBill
-		} else {
-			for i := range m.state.BillHistory {
-				if m.state.BillHistory[i].MessageID == msgID {
-					targetBill = &m.state.BillHistory[i]
-					break
-				}
+			return m.state.CurrentBill
+		}
+		for i := range m.state.BillHistory {
+			if m.state.BillHistory[i].MessageID == msgID {
+				return &m.state.BillHistory[i]
 			}
 		}
 	}
-	if targetBill == nil {
-		targetBill = m.state.CurrentBill
-	}
+	return m.state.CurrentBill
+}
+
+func (m *Manager) setPaidByUserIDOrNameOnBill(msgID, userID, username string, paid bool) (*BillItem, *BillSession, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	targetBill := m.findBillByMessageIDLocked(msgID)
 	if targetBill == nil || len(targetBill.Items) == 0 {
 		return nil, nil, false
 	}
 
-	now := time.Now().In(m.cfg.Timezone)
-	if item, ok := targetBill.Items[userID]; ok {
-		item.Paid = true
-		item.PaidAt = &now
+	applyStatus := func(item *BillItem) (*BillItem, *BillSession, bool) {
+		if paid {
+			now := time.Now().In(m.cfg.Timezone)
+			item.Paid = true
+			item.PaidAt = &now
+		} else {
+			item.Paid = false
+			item.PaidAt = nil
+		}
 		m.saveStateLocked()
 		return item, targetBill, true
+	}
+
+	if item, ok := targetBill.Items[userID]; ok {
+		return applyStatus(item)
 	}
 
 	target := strings.ToLower(strings.TrimPrefix(username, "@"))
@@ -2489,14 +2593,21 @@ func (m *Manager) MarkPaidByUserIDOrNameOnBill(msgID, userID, username string) (
 		uLower := strings.ToLower(strings.TrimPrefix(item.Username, "@"))
 		dLower := strings.ToLower(strings.TrimPrefix(item.DisplayName, "@"))
 		if uLower == target || dLower == target || item.UserID == target {
-			item.Paid = true
-			item.PaidAt = &now
-			m.saveStateLocked()
-			return item, targetBill, true
+			return applyStatus(item)
 		}
 	}
 
 	return nil, nil, false
+}
+
+// MarkPaidByUserIDOrNameOnBill marks a user as paid on a specific bill (identified by msgID) or current bill.
+func (m *Manager) MarkPaidByUserIDOrNameOnBill(msgID, userID, username string) (*BillItem, *BillSession, bool) {
+	return m.setPaidByUserIDOrNameOnBill(msgID, userID, username, true)
+}
+
+// MarkUnpaidByUserIDOrNameOnBill marks a user as unpaid on a specific bill (identified by msgID) or current bill.
+func (m *Manager) MarkUnpaidByUserIDOrNameOnBill(msgID, userID, username string) (*BillItem, *BillSession, bool) {
+	return m.setPaidByUserIDOrNameOnBill(msgID, userID, username, false)
 }
 
 // MarkPaidByUserIDOrName marks a user as paid by their user ID or username on the active bill.
@@ -2641,22 +2752,7 @@ func (m *Manager) MarkUnpaidOnBill(msgID string, names []string) (unmarked []*Bi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var targetBill *BillSession
-	if msgID != "" {
-		if m.state.CurrentBill != nil && m.state.CurrentBill.MessageID == msgID {
-			targetBill = m.state.CurrentBill
-		} else {
-			for i := range m.state.BillHistory {
-				if m.state.BillHistory[i].MessageID == msgID {
-					targetBill = &m.state.BillHistory[i]
-					break
-				}
-			}
-		}
-	}
-	if targetBill == nil {
-		targetBill = m.state.CurrentBill
-	}
+	targetBill := m.findBillByMessageIDLocked(msgID)
 	if targetBill == nil || len(targetBill.Items) == 0 {
 		return nil, nil, fmt.Errorf("chưa có hoá đơn nào đang mở")
 	}

@@ -1523,4 +1523,199 @@ func TestGetSummaryWithArgs_ActiveInPastAndPreviousIsToday(t *testing.T) {
 	}
 }
 
+func TestParseMatchSchedule_EdgeCasesAndTimeParsing(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	now := time.Date(2026, 11, 25, 9, 0, 0, 0, loc) // Wednesday 25/11/2026 -> NextMatchInfo is Thursday 26/11
+
+	// Court number "sân số 2" must not be stripped by time regex when followed by "lúc 19:00"
+	_, _, tm1, court1, _, err := ParseMatchSchedule("sân số 2 lúc 19:00", now, loc)
+	if err != nil || court1 != "Sân số 2" || tm1 != "19:00" {
+		t.Errorf("expected court 'Sân số 2' and time '19:00', got court=%q time=%q err=%v", court1, tm1, err)
+	}
+
+	// Substrings "mai"/"mot" inside words like "email"/"motion" must not match relative dates
+	day2, date2, _, _, spec2, err := ParseMatchSchedule("19:00 gửi qua email motion", now, loc)
+	if err != nil || spec2 || date2 != "26/11/2026" || day2 != "Thứ Năm" {
+		t.Errorf("expected non-specified date fallback 26/11/2026, got day=%s date=%s spec=%v err=%v", day2, date2, spec2, err)
+	}
+
+	// Support morning / 10h / 23h times in parseHourMin & ParseMatchSchedule
+	for _, tc := range []struct {
+		input string
+		wantH int
+		wantM int
+	}{
+		{"08:30", 8, 30},
+		{"7:30", 7, 30},
+		{"10:00", 10, 0},
+		{"23:00", 23, 0},
+		{"10h30", 10, 30},
+	} {
+		h, mn, ok := parseHourMin(tc.input)
+		if !ok || h != tc.wantH || mn != tc.wantM {
+			t.Errorf("parseHourMin(%q) = (%d,%d,%v), want (%d,%d,true)", tc.input, h, mn, ok, tc.wantH, tc.wantM)
+		}
+	}
+
+	// Dec -> Jan year rollover when year is omitted
+	decNow := time.Date(2026, 12, 28, 9, 0, 0, 0, loc)
+	_, decDate, _, _, decSpec, _ := ParseMatchSchedule("02/01 14:00", decNow, loc)
+	if !decSpec || decDate != "02/01/2027" {
+		t.Errorf("expected rollover to 02/01/2027, got %s (spec=%v)", decDate, decSpec)
+	}
+
+	// Invalid calendar date (31/02) should not falsely match as 03/03
+	_, _, _, _, invalidSpec, _ := ParseMatchSchedule("31/02 19:00", now, loc)
+	if invalidSpec {
+		t.Errorf("expected invalid date 31/02 to be ignored, got dateSpecified=true")
+	}
+
+	// NextMatchInfo on Sunday returns Thứ Hai (not lowercase "ngày mai")
+	sun := time.Date(2026, 11, 29, 9, 0, 0, 0, loc)
+	sunDay, sunDate, _ := NextMatchInfo(sun)
+	if sunDay != "Thứ Hai" || sunDate != "30/11/2026" {
+		t.Errorf("expected Thứ Hai 30/11/2026 on Sunday NextMatchInfo, got %s %s", sunDay, sunDate)
+	}
+}
+
+func TestCustomParticipantsBill_PrefersTodayActiveMatchAfterSwap(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	mgr := NewManager(Config{
+		Enabled:   true,
+		ClanID:    "c1",
+		ChannelID: "ch1",
+		Timezone:  loc,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+	}, &mockSender{})
+
+	now := time.Now().In(loc)
+	todayStr := now.Format("02/01/2006")
+	todayDay := DayOfWeekVietnamese(now.Weekday())
+	tomorrowStr := now.AddDate(0, 0, 1).Format("02/01/2006")
+	tomorrowDay := DayOfWeekVietnamese(now.AddDate(0, 0, 1).Weekday())
+
+	// After swap: Active is today, Previous is tomorrow (future)
+	mgr.state.MatchDate = todayStr
+	mgr.state.MatchDay = todayDay
+	mgr.state.PreviousMatchDate = tomorrowStr
+	mgr.state.PreviousMatchDay = tomorrowDay
+
+	p1 := Participant{UserID: "u1", Username: "alice", Slots: 1}
+	p2 := Participant{UserID: "u2", Username: "bob", Slots: 1}
+
+	bill, _, err := mgr.CreateSplitBill("200k", p1, p2)
+	if err != nil {
+		t.Fatalf("CreateSplitBill error: %v", err)
+	}
+	if bill.MatchDate != todayStr {
+		t.Errorf("expected split bill to use today's active date %s, got %s", todayStr, bill.MatchDate)
+	}
+
+	moneyBill, err := mgr.CreateMoneyBill(50000, p1, p2)
+	if err != nil {
+		t.Fatalf("CreateMoneyBill error: %v", err)
+	}
+	if moneyBill.MatchDate != todayStr {
+		t.Errorf("expected money bill to use today's active date %s, got %s", todayStr, moneyBill.MatchDate)
+	}
+
+	// Reverse case: Active is tomorrow (future), Previous is today -> should pick today (Previous)
+	mgr.state.MatchDate = tomorrowStr
+	mgr.state.MatchDay = tomorrowDay
+	mgr.state.PreviousMatchDate = todayStr
+	mgr.state.PreviousMatchDay = todayDay
+
+	bill2, _, err := mgr.CreateSplitBill("200k", p1, p2)
+	if err != nil {
+		t.Fatalf("CreateSplitBill 2 error: %v", err)
+	}
+	if bill2.MatchDate != todayStr {
+		t.Errorf("expected split bill to use today's previous date %s when active is in future, got %s", todayStr, bill2.MatchDate)
+	}
+}
+
+func TestPreviousMatch_NotGoingSyncAndBillReactionToggle(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:   true,
+		ClanID:    "c1",
+		ChannelID: "ch1",
+		Timezone:  loc,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+	}, sender)
+
+	now := time.Now().In(loc)
+	todayStr := now.Format("02/01/2006")
+	todayDay := DayOfWeekVietnamese(now.Weekday())
+
+	// Simulate active session opened on Fri 19:00 with 0 reactions when next session was triggered
+	mgr.state.PreviousMatchDate = todayStr
+	mgr.state.PreviousMatchDay = todayDay
+	mgr.state.PreviousDiemDanhMessageID = "msg-prev"
+	mgr.state.MatchDate = now.AddDate(0, 0, 1).Format("02/01/2006")
+	mgr.state.MatchDay = DayOfWeekVietnamese(now.AddDate(0, 0, 1).Weekday())
+	mgr.state.DiemDanhMessageID = "msg-active"
+
+	// Late :cong1: and :tru1: reactions arrive on msg-prev
+	mgr.RecordReaction("ch1", "msg-prev", "u1", "alice", ":cong1:", false, 1)
+	mgr.RecordReaction("ch1", "msg-prev", "u2", "bob", ":tru1:", false, 1)
+
+	sum := mgr.GetSummaryWithArgs(context.Background(), "hom nay")
+	if !strings.Contains(sum, "alice") || !strings.Contains(sum, "Vắng mặt (1 người):** bob") {
+		t.Errorf("expected previous summary to list alice going and bob absent, got:\n%s", sum)
+	}
+	if len(mgr.state.MatchHistory) != 1 || len(mgr.state.MatchHistory[0].Attendees) != 1 || len(mgr.state.MatchHistory[0].Absentees) != 1 {
+		t.Errorf("expected MatchHistory entry created & synced on late reaction, got %+v", mgr.state.MatchHistory)
+	}
+
+	// Symmetric paid / unpaid reaction toggling by UserID
+	bill, _, err := mgr.CreateSplitBill("200k", Participant{UserID: "u1", Username: "alice", Slots: 1}, Participant{UserID: "u2", Username: "bob", Slots: 1})
+	if err != nil {
+		t.Fatalf("CreateSplitBill failed: %v", err)
+	}
+	bill.MessageID = "bill-msg"
+	if _, _, ok := mgr.MarkPaidByUserIDOrNameOnBill("bill-msg", "u1", "SomeOtherNick"); !ok {
+		t.Fatalf("expected MarkPaidByUserIDOrNameOnBill to match by userID")
+	}
+	if !bill.Items["u1"].Paid {
+		t.Errorf("expected u1 Paid=true")
+	}
+	if _, _, ok := mgr.MarkUnpaidByUserIDOrNameOnBill("bill-msg", "u1", "SomeOtherNick"); !ok {
+		t.Fatalf("expected MarkUnpaidByUserIDOrNameOnBill to match by userID")
+	}
+	if bill.Items["u1"].Paid {
+		t.Errorf("expected u1 Paid=false after unmark")
+	}
+}
+
+func TestTriggerReminder_UnconfirmedFallbackTime(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:   true,
+		ClanID:    "c1",
+		ChannelID: "ch1",
+		Timezone:  loc,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+	}, sender)
+
+	now := time.Date(2026, 11, 27, 18, 0, 0, 0, loc)
+	mgr.state.MatchDay = "Thứ Sáu"
+	mgr.state.MatchDate = "27/11/2026"
+	mgr.state.Confirmed = false
+	mgr.state.MatchTime = ""
+
+	if err := mgr.TriggerReminder(context.Background(), now); err != nil {
+		t.Fatalf("TriggerReminder error: %v", err)
+	}
+	if sender.invocations == 0 {
+		t.Fatalf("expected reminder message to be sent")
+	}
+	msg := sender.lastText
+	if strings.Contains(msg, "****") || !strings.Contains(msg, "19:00 - 19:30") {
+		t.Errorf("expected fallback time 19:00 - 19:30 without blank bold markers, got:\n%s", msg)
+	}
+}
+
 
