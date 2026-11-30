@@ -87,28 +87,46 @@ type LeaderboardEntry struct {
 	AbsentCount int
 }
 
-// AttendanceState persists the current check-in session, bill, and history.
+// MatchSession holds all attendance, confirmation, and court state for a single match date.
+type MatchSession struct {
+	SessionID         string                 `json:"session_id"`
+	CallTime          time.Time              `json:"call_time"`
+	DiemDanhMessageID string                 `json:"diemdanh_message_id"`
+	MatchDay          string                 `json:"match_day"`
+	MatchDate         string                 `json:"match_date"` // DD/MM/YYYY
+	MatchTime         string                 `json:"match_time"`
+	Confirmed         bool                   `json:"confirmed"`
+	ConfirmedBy       string                 `json:"confirmed_by,omitempty"`
+	ConfirmedAt       *time.Time             `json:"confirmed_at,omitempty"`
+	CourtBooked       string                 `json:"court_booked,omitempty"`
+	ReactionsGoing    map[string]string      `json:"reactions_going,omitempty"`
+	ReactionsNotGoing map[string]string      `json:"reactions_not_going,omitempty"`
+	GoingParticipants map[string]Participant `json:"going_participants,omitempty"`
+}
+
+// AttendanceState persists the check-in sessions, bills, and history.
 type AttendanceState struct {
-	SessionID                  string                 `json:"session_id"`          // e.g. "match-2026-11-17"
-	CallTime                   time.Time              `json:"call_time"`           // when check-in was triggered
-	DiemDanhMessageID          string                 `json:"diemdanh_message_id"` // message ID of the attendance call
-	MatchDay                   string                 `json:"match_day"`           // e.g. "Thứ Ba"
-	MatchDate                  string                 `json:"match_date"`          // e.g. "17/11/2026"
-	MatchTime                  string                 `json:"match_time"`          // e.g. "18:00"
-	Confirmed                  bool                   `json:"confirmed"`           // officially confirmed by admin
-	ConfirmedBy                string                 `json:"confirmed_by,omitempty"`
-	ConfirmedAt                *time.Time             `json:"confirmed_at,omitempty"`
-	CourtBooked                string                 `json:"court_booked,omitempty"`
-	LastDiemDanh               string                 `json:"last_diemdanh"`       // e.g. "2026-11-16_09"
-	LastReminder               string                 `json:"last_reminder"`       // e.g. "2026-11-17_17"
-	ReactionsGoing             map[string]string      `json:"reactions_going"`     // userID -> username (:cong1:)
-	ReactionsNotGoing          map[string]string      `json:"reactions_not_going"` // userID -> username (:tru1:)
-	GoingParticipants          map[string]Participant `json:"going_participants,omitempty"`
-	PreviousMatchParticipants  []Participant          `json:"previous_match_participants,omitempty"`
-	PreviousReactionsNotGoing  map[string]string      `json:"previous_reactions_not_going,omitempty"`
-	PreviousMatchDay           string                 `json:"previous_match_day,omitempty"`
-	PreviousMatchDate          string                 `json:"previous_match_date,omitempty"`
-	PreviousDiemDanhMessageID  string                 `json:"previous_diemdanh_message_id,omitempty"`
+	SessionID                  string                   `json:"session_id"`          // e.g. "match-2026-11-17"
+	CallTime                   time.Time                `json:"call_time"`           // when check-in was triggered
+	DiemDanhMessageID          string                   `json:"diemdanh_message_id"` // message ID of the attendance call
+	MatchDay                   string                   `json:"match_day"`           // e.g. "Thứ Ba"
+	MatchDate                  string                   `json:"match_date"`          // e.g. "17/11/2026"
+	MatchTime                  string                   `json:"match_time"`          // e.g. "18:00"
+	Confirmed                  bool                     `json:"confirmed"`           // officially confirmed by admin
+	ConfirmedBy                string                   `json:"confirmed_by,omitempty"`
+	ConfirmedAt                *time.Time               `json:"confirmed_at,omitempty"`
+	CourtBooked                string                   `json:"court_booked,omitempty"`
+	LastDiemDanh               string                   `json:"last_diemdanh"`       // e.g. "2026-11-16_09"
+	LastReminder               string                   `json:"last_reminder"`       // e.g. "2026-11-17_17"
+	ReactionsGoing             map[string]string        `json:"reactions_going"`     // userID -> username (:cong1:)
+	ReactionsNotGoing          map[string]string        `json:"reactions_not_going"` // userID -> username (:tru1:)
+	GoingParticipants          map[string]Participant   `json:"going_participants,omitempty"`
+	Sessions                   map[string]*MatchSession `json:"sessions,omitempty"` // keyed by DD/MM/YYYY
+	PreviousMatchParticipants  []Participant            `json:"previous_match_participants,omitempty"`
+	PreviousReactionsNotGoing  map[string]string        `json:"previous_reactions_not_going,omitempty"`
+	PreviousMatchDay           string                   `json:"previous_match_day,omitempty"`
+	PreviousMatchDate          string                   `json:"previous_match_date,omitempty"`
+	PreviousDiemDanhMessageID  string                   `json:"previous_diemdanh_message_id,omitempty"`
 	CustomPaymentQR            string                 `json:"custom_payment_qr,omitempty"`
 	NextBillNumber             int                    `json:"next_bill_number,omitempty"`
 	CurrentBill                *BillSession           `json:"current_bill,omitempty"`
@@ -238,14 +256,28 @@ func (m *Manager) IsAdmin(userID string) bool {
 	return false
 }
 
-// IsConfirmed returns true if the current match schedule is officially confirmed.
+// IsConfirmed returns true if the active or any upcoming match session is officially confirmed.
 func (m *Manager) IsConfirmed() bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.state.Confirmed
+	m.ensureSessionsLocked()
+	if m.state.Confirmed {
+		return true
+	}
+	now := time.Now().In(m.cfg.Timezone)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
+	for _, s := range m.state.Sessions {
+		if s == nil || !s.Confirmed {
+			continue
+		}
+		if t, ok := m.parseSessionDate(s.MatchDate); ok && !t.Before(today) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) loadState() {
@@ -267,6 +299,9 @@ func (m *Manager) loadState() {
 			}
 			if s.PreviousReactionsNotGoing == nil {
 				s.PreviousReactionsNotGoing = make(map[string]string)
+			}
+			if s.Sessions == nil {
+				s.Sessions = make(map[string]*MatchSession)
 			}
 			if s.MatchHistory == nil {
 				s.MatchHistory = make([]MatchRecord, 0)
@@ -340,6 +375,22 @@ func (m *Manager) loadState() {
 				for uid, uname := range s.PreviousReactionsNotGoing {
 					s.PreviousReactionsNotGoing[uid] = m.registry.ResolveDisplayName(uid, uname)
 				}
+				for _, sess := range s.Sessions {
+					if sess == nil {
+						continue
+					}
+					for uid, uname := range sess.ReactionsGoing {
+						sess.ReactionsGoing[uid] = m.registry.ResolveDisplayName(uid, uname)
+					}
+					for uid, uname := range sess.ReactionsNotGoing {
+						sess.ReactionsNotGoing[uid] = m.registry.ResolveDisplayName(uid, uname)
+					}
+					for uid, p := range sess.GoingParticipants {
+						p.Username = m.registry.ResolveDisplayName(p.UserID, p.Username)
+						p.DisplayName = m.registry.ResolveDisplayName(p.UserID, p.DisplayName)
+						sess.GoingParticipants[uid] = p
+					}
+				}
 				for uid, p := range s.GoingParticipants {
 					p.Username = m.registry.ResolveDisplayName(p.UserID, p.Username)
 					p.DisplayName = m.registry.ResolveDisplayName(p.UserID, p.DisplayName)
@@ -367,8 +418,11 @@ func (m *Manager) loadState() {
 			}
 
 			m.state = s
+			m.ensureSessionsLocked()
+			m.syncLegacyViewsLocked(m.state.MatchDate)
 			m.log.Info("loaded badminton attendance state",
 				"session", s.SessionID,
+				"sessions_count", len(m.state.Sessions),
 				"reactions_going", len(s.ReactionsGoing), "reactions_not_going", len(s.ReactionsNotGoing),
 				"participants", len(s.GoingParticipants), "matches_history", len(s.MatchHistory),
 				"bills_history", len(s.BillHistory), "next_bill_number", s.NextBillNumber)
@@ -379,6 +433,7 @@ func (m *Manager) loadState() {
 		ReactionsGoing:            make(map[string]string),
 		ReactionsNotGoing:         make(map[string]string),
 		GoingParticipants:         make(map[string]Participant),
+		Sessions:                  make(map[string]*MatchSession),
 		PreviousReactionsNotGoing: make(map[string]string),
 		BillHistory:               make([]BillSession, 0),
 		MatchHistory:              make([]MatchRecord, 0),
@@ -393,7 +448,307 @@ func (m *Manager) saveStateLocked() {
 	}
 }
 
-// RecordReaction registers a member reaction (:cong1: or :tru1:) to the attendance post.
+func initSessionMaps(s *MatchSession) {
+	if s.ReactionsGoing == nil {
+		s.ReactionsGoing = make(map[string]string)
+	}
+	if s.ReactionsNotGoing == nil {
+		s.ReactionsNotGoing = make(map[string]string)
+	}
+	if s.GoingParticipants == nil {
+		s.GoingParticipants = make(map[string]Participant)
+	}
+}
+
+func (m *Manager) parseSessionDate(dateStr string) (time.Time, bool) {
+	if dateStr == "" {
+		return time.Time{}, false
+	}
+	loc := m.cfg.Timezone
+	if loc == nil {
+		loc = time.Local
+	}
+	t, err := time.ParseInLocation("02/01/2006", dateStr, loc)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func (m *Manager) sessionParticipantsLocked(s *MatchSession) []Participant {
+	if s == nil {
+		return nil
+	}
+	var out []Participant
+	for _, p := range s.GoingParticipants {
+		disp := m.ResolveDisplayName(p.UserID, p.Username)
+		if disp == "" {
+			disp = m.ResolveDisplayName(p.UserID, p.DisplayName)
+		}
+		if disp == "" {
+			disp = p.Username
+		}
+		slots := p.Slots
+		if slots <= 0 {
+			slots = 1
+		}
+		out = append(out, Participant{
+			UserID:      p.UserID,
+			Username:    disp,
+			DisplayName: disp,
+			Slots:       slots,
+		})
+	}
+	if len(out) == 0 {
+		for uid, uname := range s.ReactionsGoing {
+			disp := m.ResolveDisplayName(uid, uname)
+			if disp == "" {
+				disp = uname
+			}
+			out = append(out, Participant{UserID: uid, Username: disp, DisplayName: disp, Slots: 1})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Username < out[j].Username
+	})
+	return out
+}
+
+func (m *Manager) sessionAbsenteesLocked(s *MatchSession) []string {
+	if s == nil {
+		return nil
+	}
+	absentees := make([]string, 0, len(s.ReactionsNotGoing))
+	for uid, uname := range s.ReactionsNotGoing {
+		disp := m.ResolveDisplayName(uid, uname)
+		if disp == "" {
+			disp = uname
+		}
+		if disp == "" {
+			disp = uid
+		}
+		absentees = append(absentees, disp)
+	}
+	sort.Strings(absentees)
+	return absentees
+}
+
+func (m *Manager) syncMatchHistoryForSessionLocked(s *MatchSession, completedAt time.Time) {
+	if s == nil || s.MatchDate == "" {
+		return
+	}
+	attendees := m.sessionParticipantsLocked(s)
+	absentees := m.sessionAbsenteesLocked(s)
+	if len(attendees) == 0 && len(absentees) == 0 {
+		return
+	}
+	sid := s.SessionID
+	if sid == "" {
+		sid = "match-" + s.MatchDate
+	}
+	for i := range m.state.MatchHistory {
+		if m.state.MatchHistory[i].MatchDate == s.MatchDate {
+			m.state.MatchHistory[i].MatchDay = s.MatchDay
+			m.state.MatchHistory[i].Attendees = attendees
+			m.state.MatchHistory[i].Absentees = absentees
+			return
+		}
+	}
+	m.state.MatchHistory = append(m.state.MatchHistory, MatchRecord{
+		SessionID:   sid,
+		MatchDay:    s.MatchDay,
+		MatchDate:   s.MatchDate,
+		Attendees:   attendees,
+		Absentees:   absentees,
+		CompletedAt: completedAt,
+	})
+}
+
+// ensureSessionsLocked lazily migrates legacy top-level Active/Previous fields into Sessions[date].
+func (m *Manager) ensureSessionsLocked() {
+	if m.state.Sessions == nil {
+		m.state.Sessions = make(map[string]*MatchSession)
+	}
+	for _, s := range m.state.Sessions {
+		if s != nil {
+			initSessionMaps(s)
+		}
+	}
+
+	if m.state.MatchDate != "" && m.state.Sessions[m.state.MatchDate] == nil {
+		sess := &MatchSession{
+			SessionID:         m.state.SessionID,
+			CallTime:          m.state.CallTime,
+			DiemDanhMessageID: m.state.DiemDanhMessageID,
+			MatchDay:          m.state.MatchDay,
+			MatchDate:         m.state.MatchDate,
+			MatchTime:         m.state.MatchTime,
+			Confirmed:         m.state.Confirmed,
+			ConfirmedBy:       m.state.ConfirmedBy,
+			ConfirmedAt:       m.state.ConfirmedAt,
+			CourtBooked:       m.state.CourtBooked,
+			ReactionsGoing:    make(map[string]string),
+			ReactionsNotGoing: make(map[string]string),
+			GoingParticipants: make(map[string]Participant),
+		}
+		if sess.SessionID == "" {
+			sess.SessionID = "match-" + sess.MatchDate
+		}
+		for uid, uname := range m.state.ReactionsGoing {
+			sess.ReactionsGoing[uid] = uname
+		}
+		for uid, uname := range m.state.ReactionsNotGoing {
+			sess.ReactionsNotGoing[uid] = uname
+		}
+		for uid, p := range m.state.GoingParticipants {
+			sess.GoingParticipants[uid] = p
+		}
+		for uid, uname := range sess.ReactionsGoing {
+			if _, ok := sess.GoingParticipants[uid]; !ok {
+				sess.GoingParticipants[uid] = Participant{UserID: uid, Username: uname, DisplayName: uname, Slots: 1}
+			}
+		}
+		m.state.Sessions[m.state.MatchDate] = sess
+	}
+
+	if m.state.PreviousMatchDate != "" && m.state.Sessions[m.state.PreviousMatchDate] == nil {
+		prevSess := &MatchSession{
+			SessionID:         "match-" + m.state.PreviousMatchDate,
+			DiemDanhMessageID: m.state.PreviousDiemDanhMessageID,
+			MatchDay:          m.state.PreviousMatchDay,
+			MatchDate:         m.state.PreviousMatchDate,
+			ReactionsGoing:    make(map[string]string),
+			ReactionsNotGoing: make(map[string]string),
+			GoingParticipants: make(map[string]Participant),
+		}
+		for _, p := range m.state.PreviousMatchParticipants {
+			if p.UserID == "" {
+				continue
+			}
+			slots := p.Slots
+			if slots <= 0 {
+				slots = 1
+			}
+			p.Slots = slots
+			prevSess.GoingParticipants[p.UserID] = p
+			prevSess.ReactionsGoing[p.UserID] = p.Username
+		}
+		for uid, uname := range m.state.PreviousReactionsNotGoing {
+			prevSess.ReactionsNotGoing[uid] = uname
+		}
+		m.state.Sessions[m.state.PreviousMatchDate] = prevSess
+	}
+}
+
+func (m *Manager) sortedSessionsLocked() []*MatchSession {
+	list := make([]*MatchSession, 0, len(m.state.Sessions))
+	for _, s := range m.state.Sessions {
+		if s != nil {
+			list = append(list, s)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ti, oki := m.parseSessionDate(list[i].MatchDate)
+		tj, okj := m.parseSessionDate(list[j].MatchDate)
+		if oki && okj && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return list[i].MatchDate < list[j].MatchDate
+	})
+	return list
+}
+
+func (m *Manager) pruneOldSessionsLocked(now time.Time) {
+	if len(m.state.Sessions) <= 10 {
+		return
+	}
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone).AddDate(0, 0, -14)
+	sorted := m.sortedSessionsLocked()
+	for _, s := range sorted {
+		if len(m.state.Sessions) <= 8 {
+			break
+		}
+		if s.MatchDate == m.state.MatchDate {
+			continue
+		}
+		if t, ok := m.parseSessionDate(s.MatchDate); ok && t.Before(cutoff) {
+			m.syncMatchHistoryForSessionLocked(s, now)
+			delete(m.state.Sessions, s.MatchDate)
+		}
+	}
+}
+
+// syncLegacyViewsLocked projects the primary active session and secondary previous session
+// onto the top-level AttendanceState fields for backward compatibility with tests and state inspection.
+func (m *Manager) syncLegacyViewsLocked(preferredActiveDate string) {
+	if len(m.state.Sessions) == 0 {
+		return
+	}
+
+	var active *MatchSession
+	if preferredActiveDate != "" {
+		active = m.state.Sessions[preferredActiveDate]
+	}
+	if active == nil && m.state.MatchDate != "" {
+		active = m.state.Sessions[m.state.MatchDate]
+	}
+	if active == nil {
+		sorted := m.sortedSessionsLocked()
+		if len(sorted) > 0 {
+			active = sorted[len(sorted)-1]
+		}
+	}
+
+	if active != nil {
+		initSessionMaps(active)
+		m.state.SessionID = active.SessionID
+		m.state.CallTime = active.CallTime
+		m.state.DiemDanhMessageID = active.DiemDanhMessageID
+		m.state.MatchDay = active.MatchDay
+		m.state.MatchDate = active.MatchDate
+		m.state.MatchTime = active.MatchTime
+		m.state.Confirmed = active.Confirmed
+		m.state.ConfirmedBy = active.ConfirmedBy
+		m.state.ConfirmedAt = active.ConfirmedAt
+		m.state.CourtBooked = active.CourtBooked
+		m.state.ReactionsGoing = make(map[string]string, len(active.ReactionsGoing))
+		for k, v := range active.ReactionsGoing {
+			m.state.ReactionsGoing[k] = v
+		}
+		m.state.ReactionsNotGoing = make(map[string]string, len(active.ReactionsNotGoing))
+		for k, v := range active.ReactionsNotGoing {
+			m.state.ReactionsNotGoing[k] = v
+		}
+		m.state.GoingParticipants = make(map[string]Participant, len(active.GoingParticipants))
+		for k, v := range active.GoingParticipants {
+			m.state.GoingParticipants[k] = v
+		}
+	}
+
+	var prev *MatchSession
+	sorted := m.sortedSessionsLocked()
+	for i := len(sorted) - 1; i >= 0; i-- {
+		s := sorted[i]
+		if active != nil && s.MatchDate == active.MatchDate {
+			continue
+		}
+		prev = s
+		break
+	}
+
+	if prev != nil {
+		m.state.PreviousMatchDate = prev.MatchDate
+		m.state.PreviousMatchDay = prev.MatchDay
+		m.state.PreviousDiemDanhMessageID = prev.DiemDanhMessageID
+		m.state.PreviousMatchParticipants = m.sessionParticipantsLocked(prev)
+		m.state.PreviousReactionsNotGoing = make(map[string]string, len(prev.ReactionsNotGoing))
+		for k, v := range prev.ReactionsNotGoing {
+			m.state.PreviousReactionsNotGoing[k] = v
+		}
+	}
+}
+
+// RecordReaction registers a member reaction (:cong1: or :tru1:) to the matching session's attendance post.
 func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji string, isRemove bool, count int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -405,7 +760,6 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 	cleanEmoji := strings.ToLower(strings.Trim(emoji, ":"))
 	isGoing := strings.Contains(cleanEmoji, "cong1") || cleanEmoji == "+1" || cleanEmoji == "👍" || cleanEmoji == "7239659508431615752"
 	isNotGoing := strings.Contains(cleanEmoji, "tru1") || cleanEmoji == "-1" || cleanEmoji == "👎" || cleanEmoji == "7294564276005201529"
-
 	if !isGoing && !isNotGoing {
 		return
 	}
@@ -419,17 +773,83 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 		displayName = rawUsername
 	}
 
-	// Route reaction by messageID when attendance message IDs are tracked.
-	if m.state.PreviousDiemDanhMessageID != "" && messageID == m.state.PreviousDiemDanhMessageID {
-		slots := m.recordReactionOnPreviousLocked(userID, displayName, isGoing, isNotGoing, isRemove, count)
-		m.saveStateLocked()
-		m.log.Info("recorded sport reaction on previous match", "user", displayName, "username", rawUsername, "emoji", emoji, "is_remove", isRemove, "slots", slots,
-			"prev_going_count", len(m.state.PreviousMatchParticipants), "msg_id", messageID)
+	m.ensureSessionsLocked()
+
+	// Find exact session by DiemDanhMessageID first
+	var target *MatchSession
+	hasTrackedMsgID := m.state.DiemDanhMessageID != "" || m.state.PreviousDiemDanhMessageID != ""
+	for _, s := range m.state.Sessions {
+		if s == nil {
+			continue
+		}
+		if s.DiemDanhMessageID != "" {
+			hasTrackedMsgID = true
+			if messageID != "" && s.DiemDanhMessageID == messageID {
+				target = s
+				break
+			}
+		}
+	}
+
+	if target == nil && hasTrackedMsgID {
+		m.log.Debug("ignoring reaction on unrelated message", "msg_id", messageID, "active_msg_id", m.state.DiemDanhMessageID)
 		return
 	}
 
-	if m.state.DiemDanhMessageID != "" && messageID != m.state.DiemDanhMessageID {
-		m.log.Debug("ignoring reaction on unrelated message", "msg_id", messageID, "active_msg_id", m.state.DiemDanhMessageID)
+	// Uninitialized/messageID-less fallback (e.g. direct reaction tests before any DiemDanh post)
+	if target == nil && m.state.MatchDate != "" {
+		target = m.state.Sessions[m.state.MatchDate]
+	}
+
+	applyReaction := func(goingMap map[string]Participant, reactionsGoing, reactionsNotGoing map[string]string) int {
+		slots := 0
+		if isRemove {
+			if isGoing {
+				delete(reactionsGoing, userID)
+				delete(goingMap, userID)
+			}
+			if isNotGoing {
+				delete(reactionsNotGoing, userID)
+			}
+			return 0
+		}
+		if isGoing {
+			existing, exists := goingMap[userID]
+			slots = computeUpdatedSlots(existing.Slots, exists, count)
+			goingMap[userID] = Participant{
+				UserID:      userID,
+				Username:    displayName,
+				DisplayName: displayName,
+				Slots:       slots,
+			}
+			reactionsGoing[userID] = displayName
+			delete(reactionsNotGoing, userID)
+		} else if isNotGoing {
+			reactionsNotGoing[userID] = displayName
+			delete(reactionsGoing, userID)
+			delete(goingMap, userID)
+		}
+		return slots
+	}
+
+	if target != nil {
+		initSessionMaps(target)
+		slots := applyReaction(target.GoingParticipants, target.ReactionsGoing, target.ReactionsNotGoing)
+		if target.MatchDate != m.state.MatchDate {
+			m.syncMatchHistoryForSessionLocked(target, time.Now().In(m.cfg.Timezone))
+		} else {
+			for i := range m.state.MatchHistory {
+				if m.state.MatchHistory[i].MatchDate == target.MatchDate {
+					m.syncMatchHistoryForSessionLocked(target, time.Now().In(m.cfg.Timezone))
+					break
+				}
+			}
+		}
+		m.syncLegacyViewsLocked(m.state.MatchDate)
+		m.saveStateLocked()
+		m.log.Info("recorded sport reaction", "match_date", target.MatchDate, "user", displayName, "emoji", emoji,
+			"is_remove", isRemove, "slots", slots, "going_count", len(target.ReactionsGoing),
+			"not_going_count", len(target.ReactionsNotGoing), "msg_id", messageID)
 		return
 	}
 
@@ -442,35 +862,7 @@ func (m *Manager) RecordReaction(channelID, messageID, userID, username, emoji s
 	if m.state.GoingParticipants == nil {
 		m.state.GoingParticipants = make(map[string]Participant)
 	}
-
-	slots := 0
-	if isRemove {
-		if isGoing {
-			delete(m.state.ReactionsGoing, userID)
-			delete(m.state.GoingParticipants, userID)
-		}
-		if isNotGoing {
-			delete(m.state.ReactionsNotGoing, userID)
-		}
-	} else {
-		if isGoing {
-			existing, exists := m.state.GoingParticipants[userID]
-			slots = computeUpdatedSlots(existing.Slots, exists, count)
-			m.state.GoingParticipants[userID] = Participant{
-				UserID:      userID,
-				Username:    displayName,
-				DisplayName: displayName,
-				Slots:       slots,
-			}
-			m.state.ReactionsGoing[userID] = displayName
-			delete(m.state.ReactionsNotGoing, userID)
-		} else if isNotGoing {
-			m.state.ReactionsNotGoing[userID] = displayName
-			delete(m.state.ReactionsGoing, userID)
-			delete(m.state.GoingParticipants, userID)
-		}
-	}
-
+	slots := applyReaction(m.state.GoingParticipants, m.state.ReactionsGoing, m.state.ReactionsNotGoing)
 	m.saveStateLocked()
 	m.log.Info("recorded sport reaction", "user", displayName, "username", rawUsername, "emoji", emoji, "is_remove", isRemove, "slots", slots,
 		"going_count", len(m.state.ReactionsGoing), "not_going_count", len(m.state.ReactionsNotGoing))
@@ -490,91 +882,6 @@ func computeUpdatedSlots(existingSlots int, exists bool, count int) int {
 		return count
 	}
 	return 1
-}
-
-func (m *Manager) recordReactionOnPreviousLocked(userID, displayName string, isGoing, isNotGoing, isRemove bool, count int) int {
-	if m.state.PreviousReactionsNotGoing == nil {
-		m.state.PreviousReactionsNotGoing = make(map[string]string)
-	}
-
-	slots := 0
-	idx := -1
-	for i, p := range m.state.PreviousMatchParticipants {
-		if p.UserID == userID {
-			idx = i
-			break
-		}
-	}
-
-	if isRemove {
-		if isGoing && idx >= 0 {
-			m.state.PreviousMatchParticipants = append(
-				m.state.PreviousMatchParticipants[:idx],
-				m.state.PreviousMatchParticipants[idx+1:]...,
-			)
-		}
-		if isNotGoing {
-			delete(m.state.PreviousReactionsNotGoing, userID)
-		}
-	} else if isNotGoing {
-		if idx >= 0 {
-			m.state.PreviousMatchParticipants = append(
-				m.state.PreviousMatchParticipants[:idx],
-				m.state.PreviousMatchParticipants[idx+1:]...,
-			)
-		}
-		m.state.PreviousReactionsNotGoing[userID] = displayName
-	} else if isGoing {
-		delete(m.state.PreviousReactionsNotGoing, userID)
-		if idx >= 0 {
-			slots = computeUpdatedSlots(m.state.PreviousMatchParticipants[idx].Slots, true, count)
-			m.state.PreviousMatchParticipants[idx].Username = displayName
-			m.state.PreviousMatchParticipants[idx].DisplayName = displayName
-			m.state.PreviousMatchParticipants[idx].Slots = slots
-		} else {
-			slots = computeUpdatedSlots(0, false, count)
-			m.state.PreviousMatchParticipants = append(m.state.PreviousMatchParticipants, Participant{
-				UserID:      userID,
-				Username:    displayName,
-				DisplayName: displayName,
-				Slots:       slots,
-			})
-		}
-		sort.Slice(m.state.PreviousMatchParticipants, func(i, j int) bool {
-			return m.state.PreviousMatchParticipants[i].Username < m.state.PreviousMatchParticipants[j].Username
-		})
-	}
-
-	// Keep MatchHistory entry for PreviousMatchDate in sync (and create one if missed due to 0 initial reactions)
-	if m.state.PreviousMatchDate != "" {
-		absentees := make([]string, 0, len(m.state.PreviousReactionsNotGoing))
-		for _, uname := range m.state.PreviousReactionsNotGoing {
-			absentees = append(absentees, uname)
-		}
-		sort.Strings(absentees)
-
-		foundHistory := false
-		for i := range m.state.MatchHistory {
-			if m.state.MatchHistory[i].MatchDate == m.state.PreviousMatchDate {
-				m.state.MatchHistory[i].Attendees = append([]Participant(nil), m.state.PreviousMatchParticipants...)
-				m.state.MatchHistory[i].Absentees = absentees
-				foundHistory = true
-				break
-			}
-		}
-		if !foundHistory && (len(m.state.PreviousMatchParticipants) > 0 || len(absentees) > 0) {
-			m.state.MatchHistory = append(m.state.MatchHistory, MatchRecord{
-				SessionID:   "match-" + m.state.PreviousMatchDate,
-				MatchDay:    m.state.PreviousMatchDay,
-				MatchDate:   m.state.PreviousMatchDate,
-				Attendees:   append([]Participant(nil), m.state.PreviousMatchParticipants...),
-				Absentees:   absentees,
-				CompletedAt: time.Now().In(m.cfg.Timezone),
-			})
-		}
-	}
-
-	return slots
 }
 
 // RecordMessage registers user clan nicknames from incoming sport channel messages (chat history is not persisted).
@@ -634,16 +941,30 @@ func (m *Manager) tick(ctx context.Context, now time.Time) {
 	}
 
 	// 2. Match Reminder on confirmed match day:
-	// ONLY send reminder if the match has been officially confirmed by admin
-	// AND today matches the confirmed MatchDate.
+	// ONLY send reminder if today's match session has been officially confirmed by admin.
+	todayStr := now.Format("02/01/2006")
 	m.mu.Lock()
-	confirmed := m.state.Confirmed
-	matchDateStr := m.state.MatchDate
-	mTime := m.state.MatchTime
+	m.ensureSessionsLocked()
+	var todaySess *MatchSession
+	if s := m.state.Sessions[todayStr]; s != nil && s.Confirmed {
+		todaySess = s
+	} else if m.state.Confirmed && m.state.MatchDate == todayStr {
+		todaySess = &MatchSession{
+			MatchDate: m.state.MatchDate,
+			MatchDay:  m.state.MatchDay,
+			MatchTime: m.state.MatchTime,
+			Confirmed: true,
+		}
+	}
+	var confirmed bool
+	var mTime string
+	if todaySess != nil {
+		confirmed = true
+		mTime = todaySess.MatchTime
+	}
 	m.mu.Unlock()
 
-	todayStr := now.Format("02/01/2006")
-	if confirmed && matchDateStr != "" && todayStr == matchDateStr {
+	if confirmed {
 		isSat := (weekday == time.Saturday)
 		var matchHour, matchMin int
 		var foundTime bool
@@ -681,17 +1002,16 @@ func (m *Manager) tick(ctx context.Context, now time.Time) {
 			slotKey := now.Format("2006-01-02_reminder")
 			m.mu.Lock()
 			already := m.state.LastReminder == slotKey
-			m.mu.Unlock()
 			if !already {
-				m.mu.Lock()
 				m.state.LastReminder = slotKey
 				m.saveStateLocked()
-				m.mu.Unlock()
-
+			}
+			m.mu.Unlock()
+			if !already {
 				m.log.Info("triggering confirmed match reminder based on detected time",
 					"detected_time", matchTimeStr, "found", foundTime, "remind_at", fmt.Sprintf("%02d:%02d", remindHour, remindMin))
 
-				if err := m.TriggerReminderWithTime(ctx, now, matchTimeStr, foundTime); err != nil {
+				if err := m.TriggerReminderForSession(ctx, now, todayStr, matchTimeStr, foundTime); err != nil {
 					m.log.Error("failed to trigger auto reminder", "err", err)
 				}
 			}
@@ -988,73 +1308,31 @@ func (m *Manager) TriggerDiemDanhWithArgs(ctx context.Context, now time.Time, ar
 
 func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, matchDay, matchDate, matchTime, court string) error {
 	m.mu.Lock()
-	// Archive previous match session participants before starting fresh attendance
-	var prev []Participant
-	for _, p := range m.state.GoingParticipants {
-		prev = append(prev, p)
-	}
-	if len(prev) == 0 {
-		for uid, name := range m.state.ReactionsGoing {
-			prev = append(prev, Participant{UserID: uid, Username: name, Slots: 1})
-		}
-	}
-	if len(prev) > 0 || m.state.DiemDanhMessageID != "" {
-		sort.Slice(prev, func(i, j int) bool {
-			return prev[i].Username < prev[j].Username
-		})
-		m.state.PreviousMatchParticipants = prev
-		m.state.PreviousReactionsNotGoing = make(map[string]string, len(m.state.ReactionsNotGoing))
-		for uid, uname := range m.state.ReactionsNotGoing {
-			m.state.PreviousReactionsNotGoing[uid] = uname
-		}
-		m.state.PreviousMatchDate = m.state.MatchDate
-		m.state.PreviousMatchDay = m.state.MatchDay
-		m.state.PreviousDiemDanhMessageID = m.state.DiemDanhMessageID
-	} else if m.state.MatchDate != "" && m.state.MatchDate != matchDate {
-		m.state.PreviousReactionsNotGoing = make(map[string]string)
-	}
+	m.ensureSessionsLocked()
 
-	// Archive completed match into MatchHistory
-	if m.state.MatchDate != "" && (len(prev) > 0 || len(m.state.ReactionsNotGoing) > 0) {
-		var absentees []string
-		for _, uname := range m.state.ReactionsNotGoing {
-			absentees = append(absentees, uname)
-		}
-		sort.Strings(absentees)
-
-		alreadyExists := false
-		for _, h := range m.state.MatchHistory {
-			if h.MatchDate == m.state.MatchDate {
-				alreadyExists = true
-				break
-			}
-		}
-		if !alreadyExists {
-			m.state.MatchHistory = append(m.state.MatchHistory, MatchRecord{
-				SessionID:   m.state.SessionID,
-				MatchDay:    m.state.MatchDay,
-				MatchDate:   m.state.MatchDate,
-				Attendees:   prev,
-				Absentees:   absentees,
-				CompletedAt: now,
-			})
+	// Sync the previous active session into MatchHistory before opening/updating matchDate
+	if m.state.MatchDate != "" && m.state.MatchDate != matchDate {
+		if prevSess := m.state.Sessions[m.state.MatchDate]; prevSess != nil {
+			m.syncMatchHistoryForSessionLocked(prevSess, now)
 		}
 	}
 
-	m.state.SessionID = fmt.Sprintf("match-%s", matchDate)
-	m.state.CallTime = now
-	m.state.MatchDay = matchDay
-	m.state.MatchDate = matchDate
-	m.state.MatchTime = matchTime
-	m.state.CourtBooked = court
-	m.state.Confirmed = false
-	m.state.ConfirmedBy = ""
-	m.state.ConfirmedAt = nil
-	m.state.DiemDanhMessageID = ""
-	// Clear current session reactions to start fresh attendance collection
-	m.state.ReactionsGoing = make(map[string]string)
-	m.state.ReactionsNotGoing = make(map[string]string)
-	m.state.GoingParticipants = make(map[string]Participant)
+	sess := &MatchSession{
+		SessionID:         fmt.Sprintf("match-%s", matchDate),
+		CallTime:          now,
+		DiemDanhMessageID: "",
+		MatchDay:          matchDay,
+		MatchDate:         matchDate,
+		MatchTime:         matchTime,
+		CourtBooked:       court,
+		Confirmed:         false,
+		ReactionsGoing:    make(map[string]string),
+		ReactionsNotGoing: make(map[string]string),
+		GoingParticipants: make(map[string]Participant),
+	}
+	m.state.Sessions[matchDate] = sess
+	m.pruneOldSessionsLocked(now)
+	m.syncLegacyViewsLocked(matchDate)
 	m.saveStateLocked()
 	m.mu.Unlock()
 
@@ -1080,7 +1358,11 @@ func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, ma
 
 	if msgID != "" {
 		m.mu.Lock()
-		m.state.DiemDanhMessageID = msgID
+		m.ensureSessionsLocked()
+		if s := m.state.Sessions[matchDate]; s != nil {
+			s.DiemDanhMessageID = msgID
+		}
+		m.syncLegacyViewsLocked(matchDate)
 		m.saveStateLocked()
 		m.mu.Unlock()
 
@@ -1094,7 +1376,34 @@ func (m *Manager) triggerDiemDanhInternal(ctx context.Context, now time.Time, ma
 	return nil
 }
 
-// ConfirmMatch confirms the current or custom match schedule. Only authorized admins can call this.
+var (
+	reConfirmDateStrip = regexp.MustCompile(`(?i)\b(?:\d{1,2}/\d{1,2}(?:/\d{4})?|hôm nay|hom nay|tối nay|toi nay|chiều nay|chieu nay|ngày mai|ngay mai|mai|ngày kia|ngay kia|mốt|mot|thứ hai|thu hai|thứ ba|thu ba|thứ tư|thu tu|thứ năm|thu nam|thứ sáu|thu sau|thứ bảy|thu bay|chủ nhật|chu nhat|thứ\s*[2-7]|thu\s*[2-7]|t[2-7]|cn)\b`)
+	reConfirmTimeStrip = regexp.MustCompile(`(?i)\b(?:1\d|2[0-3]|0?\d)(?::[0-5]\d|h(?:[0-5]\d)?)\b`)
+	reConfirmFiller    = regexp.MustCompile(`(?i)\b(?:khung\s*giờ|khung\s*gio|lúc|luc|tại|tai|vào|vao|giờ|gio|nhé|nhe|nha|nhá)\b`)
+)
+
+// inferCourtFallback extracts a trailing court name (e.g. "Minh Hải", "KT1") when admin omits the "sân" keyword.
+func inferCourtFallback(args string) string {
+	s := strings.TrimSpace(args)
+	if s == "" || strings.Contains(s, "?") {
+		return ""
+	}
+	s = reConfirmDateStrip.ReplaceAllString(s, " ")
+	s = reConfirmTimeStrip.ReplaceAllString(s, " ")
+	s = reConfirmFiller.ReplaceAllString(s, " ")
+	s = strings.Trim(s, " ,.;:-()[]")
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" || len([]rune(s)) > 50 {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "sân ") || strings.HasPrefix(low, "san ") {
+		return s
+	}
+	return "Sân " + s
+}
+
+// ConfirmMatch confirms the current or custom match schedule without holding locks across I/O.
 func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args string) (string, error) {
 	if !m.IsAdmin(userID) {
 		return "", fmt.Errorf("bạn không có quyền xác nhận lịch đấu. Chỉ quản trị viên mới có thể chốt lịch")
@@ -1103,86 +1412,34 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 	now := time.Now().In(m.cfg.Timezone)
 	args = strings.TrimSpace(args)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	var parsedDay, parsedDate, parsedTime, parsedCourt string
 	var dateSpecified bool
 	if args != "" {
-		d, dt, tm, c, spec, err := ParseMatchSchedule(args, now, m.cfg.Timezone)
-		if err == nil {
-			dateSpecified = spec
-			if dateSpecified {
-				// If switching to PreviousMatchDate from a different MatchDate, swap active session and previous match!
-				if dt != m.state.MatchDate && dt == m.state.PreviousMatchDate && len(m.state.PreviousMatchParticipants) > 0 {
-					var currentAsPrev []Participant
-					for _, p := range m.state.GoingParticipants {
-						currentAsPrev = append(currentAsPrev, p)
-					}
-					if len(currentAsPrev) == 0 {
-						for uid, uname := range m.state.ReactionsGoing {
-							currentAsPrev = append(currentAsPrev, Participant{UserID: uid, Username: uname, Slots: 1})
-						}
-					}
-					sort.Slice(currentAsPrev, func(i, j int) bool {
-						return currentAsPrev[i].Username < currentAsPrev[j].Username
-					})
-
-					prevParticipants := append([]Participant(nil), m.state.PreviousMatchParticipants...)
-					prevMsgID := m.state.PreviousDiemDanhMessageID
-
-					m.state.PreviousMatchParticipants = currentAsPrev
-					m.state.PreviousReactionsNotGoing = make(map[string]string, len(m.state.ReactionsNotGoing))
-					for uid, uname := range m.state.ReactionsNotGoing {
-						m.state.PreviousReactionsNotGoing[uid] = uname
-					}
-					m.state.PreviousMatchDay = m.state.MatchDay
-					m.state.PreviousMatchDate = m.state.MatchDate
-					m.state.PreviousDiemDanhMessageID = m.state.DiemDanhMessageID
-
-					m.state.GoingParticipants = make(map[string]Participant)
-					m.state.ReactionsGoing = make(map[string]string)
-					m.state.ReactionsNotGoing = make(map[string]string)
-					for _, p := range prevParticipants {
-						m.state.GoingParticipants[p.UserID] = p
-						m.state.ReactionsGoing[p.UserID] = p.Username
-					}
-					if prevMsgID != "" {
-						m.state.DiemDanhMessageID = prevMsgID
-					}
-				}
-				m.state.SessionID = fmt.Sprintf("match-%s", dt)
-				m.state.MatchDay = d
-				m.state.MatchDate = dt
-			}
-			if tm != "" {
-				m.state.MatchTime = tm
-			}
-			if c != "" {
-				m.state.CourtBooked = c
-			}
-		}
-
-		// If regex did not extract court or time, call LLM specifically on admin's confirm text
-		if (m.state.CourtBooked == "" || m.state.MatchTime == "") && (m.cfg.OpenAIKey != "" || m.cfg.GeminiKey != "") {
-			aiCourt, aiTime, aiDate, aiDay := m.callParseAdminConfirmAI(ctx, args, now)
-			if m.state.CourtBooked == "" && aiCourt != "" {
-				m.state.CourtBooked = aiCourt
-			}
-			if m.state.MatchTime == "" && aiTime != "" {
-				m.state.MatchTime = aiTime
-			}
-			if !dateSpecified && aiDate != "" {
-				m.state.MatchDate = aiDate
-				m.state.MatchDay = aiDay
-			}
+		if d, dt, tm, c, spec, err := ParseMatchSchedule(args, now, m.cfg.Timezone); err == nil {
+			parsedDay, parsedDate, parsedTime, parsedCourt, dateSpecified = d, dt, tm, c, spec
 		}
 	}
 
-	if m.state.MatchDate == "" {
-		mDay, mDate, mTime := NextMatchInfo(now)
-		m.state.MatchDay = mDay
-		m.state.MatchDate = mDate
-		m.state.MatchTime = mTime
+	m.mu.Lock()
+	m.ensureSessionsLocked()
+	targetDate := m.state.MatchDate
+	if dateSpecified && parsedDate != "" {
+		targetDate = parsedDate
+	} else if targetDate == "" {
+		d, dt, _ := NextMatchInfo(now)
+		parsedDay = d
+		targetDate = dt
+	}
+
+	existingSess := m.state.Sessions[targetDate]
+	needAI := args != "" && (m.cfg.OpenAIKey != "" || m.cfg.GeminiKey != "") &&
+		(parsedCourt == "" && (existingSess == nil || existingSess.CourtBooked == "") ||
+			parsedTime == "" && (existingSess == nil || existingSess.MatchTime == ""))
+	m.mu.Unlock()
+
+	var aiCourt, aiTime, aiDate, aiDay string
+	if needAI {
+		aiCourt, aiTime, aiDate, aiDay = m.callParseAdminConfirmAI(ctx, args, now)
 	}
 
 	dispUser := m.ResolveDisplayName(userID, username)
@@ -1190,31 +1447,106 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 		dispUser = username
 	}
 
-	m.state.Confirmed = true
-	m.state.ConfirmedBy = dispUser
-	m.state.ConfirmedAt = &now
+	m.mu.Lock()
+	m.ensureSessionsLocked()
+
+	if !dateSpecified && aiDate != "" {
+		targetDate = aiDate
+		if aiDay != "" {
+			parsedDay = aiDay
+		}
+	}
+	if targetDate == "" {
+		mDay, mDate, mTime := NextMatchInfo(now)
+		targetDate = mDate
+		parsedDay = mDay
+		if parsedTime == "" {
+			parsedTime = mTime
+		}
+	}
+
+	sess := m.state.Sessions[targetDate]
+	if sess == nil {
+		if parsedDay == "" {
+			if t, ok := m.parseSessionDate(targetDate); ok {
+				parsedDay = DayOfWeekVietnamese(t.Weekday())
+			}
+		}
+		sess = &MatchSession{
+			SessionID:         fmt.Sprintf("match-%s", targetDate),
+			CallTime:          now,
+			MatchDay:          parsedDay,
+			MatchDate:         targetDate,
+			ReactionsGoing:    make(map[string]string),
+			ReactionsNotGoing: make(map[string]string),
+			GoingParticipants: make(map[string]Participant),
+		}
+		// Absorb reactions recorded when MatchDate was still uninitialized ("")
+		if m.state.MatchDate == "" {
+			for k, v := range m.state.GoingParticipants {
+				sess.GoingParticipants[k] = v
+			}
+			for k, v := range m.state.ReactionsGoing {
+				sess.ReactionsGoing[k] = v
+			}
+			for k, v := range m.state.ReactionsNotGoing {
+				sess.ReactionsNotGoing[k] = v
+			}
+		}
+		m.state.Sessions[targetDate] = sess
+	}
+	initSessionMaps(sess)
+
+	if parsedDay != "" && sess.MatchDay == "" {
+		sess.MatchDay = parsedDay
+	}
+	if parsedTime != "" {
+		sess.MatchTime = parsedTime
+	} else if aiTime != "" && sess.MatchTime == "" {
+		sess.MatchTime = aiTime
+	}
+	if sess.MatchTime == "" {
+		if sess.MatchDay == "Thứ Bảy" {
+			sess.MatchTime = "14:00"
+		} else {
+			sess.MatchTime = "19:00 - 19:30"
+		}
+	}
+	if parsedCourt != "" {
+		sess.CourtBooked = parsedCourt
+	} else if aiCourt != "" && sess.CourtBooked == "" {
+		sess.CourtBooked = aiCourt
+	} else if fallbackCourt := inferCourtFallback(args); fallbackCourt != "" && sess.CourtBooked == "" {
+		sess.CourtBooked = fallbackCourt
+	}
+
+	sess.Confirmed = true
+	sess.ConfirmedBy = dispUser
+	sess.ConfirmedAt = &now
+
+	m.syncLegacyViewsLocked(targetDate)
 	m.saveStateLocked()
 
-	tag := "@" + m.cfg.RoleName
-	goingCount := len(m.state.GoingParticipants)
+	participants := m.sessionParticipantsLocked(sess)
+	goingCount := len(participants)
 	totalSlots := 0
-	for _, p := range m.state.GoingParticipants {
+	for _, p := range participants {
 		totalSlots += p.Slots
-	}
-	if goingCount == 0 {
-		goingCount = len(m.state.ReactionsGoing)
-		totalSlots = goingCount
 	}
 	goingText := fmt.Sprintf("%d người", goingCount)
 	if totalSlots > goingCount {
 		goingText = fmt.Sprintf("%d người - %d slot", goingCount, totalSlots)
 	}
-
-	courtStr := m.state.CourtBooked
+	courtStr := sess.CourtBooked
 	if courtStr == "" {
 		courtStr = "Sẽ cập nhật trước giờ đánh"
 	}
+	mDay := sess.MatchDay
+	mDate := sess.MatchDate
+	mTime := sess.MatchTime
+	m.mu.Unlock()
 
+	tag := "@" + m.cfg.RoleName
 	msg := fmt.Sprintf(
 		"🏸 **[ĐÃ XÁC NHẬN LỊCH ĐÁNH CẦU - %s (%s)]** ✅\n\n"+
 			"Quản trị viên @%s đã **chốt lịch chính thức** cho %s:\n"+
@@ -1223,10 +1555,10 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 			"• 🏟️ **Sân:** %s\n"+
 			"• 👥 **Số người tham gia hiện tại:** %s\n\n"+
 			"👉 Bot sẽ gửi thông báo nhắc trước **1 tiếng** cho mọi người chuẩn bị đồ nhé! 🔥",
-		strings.ToUpper(m.state.MatchDay), m.state.MatchDate,
+		strings.ToUpper(mDay), mDate,
 		dispUser, tag,
-		m.state.MatchDay, m.state.MatchDate,
-		m.state.MatchTime,
+		mDay, mDate,
+		mTime,
 		courtStr,
 		goingText,
 	)
@@ -1235,8 +1567,8 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 	return msg, err
 }
 
-// CancelMatch cancels the current match schedule. Only authorized admins can call this.
-func (m *Manager) CancelMatch(ctx context.Context, userID, username string) (string, error) {
+// CancelMatch cancels the target match schedule (supports optional date arg like "t7" or "hom nay").
+func (m *Manager) CancelMatch(ctx context.Context, userID, username string, args ...string) (string, error) {
 	if !m.IsAdmin(userID) {
 		return "", fmt.Errorf("bạn không có quyền hủy lịch thi đấu. Chỉ quản trị viên mới có thể hủy lịch")
 	}
@@ -1246,14 +1578,60 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string) (str
 		dispUser = username
 	}
 
-	m.mu.Lock()
-	day := m.state.MatchDay
-	date := m.state.MatchDate
+	arg := ""
+	if len(args) > 0 {
+		arg = strings.TrimSpace(args[0])
+	}
+	now := time.Now().In(m.cfg.Timezone)
+	todayStr := now.Format("02/01/2006")
 
-	m.state.Confirmed = false
-	m.state.ConfirmedBy = ""
-	m.state.ConfirmedAt = nil
-	m.state.CourtBooked = ""
+	m.mu.Lock()
+	m.ensureSessionsLocked()
+
+	var target *MatchSession
+	if arg != "" {
+		d, dt, _, _, spec, err := ParseMatchSchedule(arg, now, m.cfg.Timezone)
+		if err == nil && spec {
+			target = m.state.Sessions[dt]
+			if target == nil {
+				m.mu.Unlock()
+				return "", fmt.Errorf("không tìm thấy buổi đánh ngày %s (%s) để hủy", d, dt)
+			}
+		}
+	}
+	if target == nil {
+		if s := m.state.Sessions[todayStr]; s != nil && s.Confirmed {
+			target = s
+		} else if s := m.state.Sessions[m.state.MatchDate]; s != nil {
+			target = s
+		} else {
+			sorted := m.sortedSessionsLocked()
+			for i := len(sorted) - 1; i >= 0; i-- {
+				if sorted[i].Confirmed {
+					target = sorted[i]
+					break
+				}
+			}
+		}
+	}
+
+	var day, date string
+	if target != nil {
+		target.Confirmed = false
+		target.ConfirmedBy = ""
+		target.ConfirmedAt = nil
+		target.CourtBooked = ""
+		day = target.MatchDay
+		date = target.MatchDate
+		m.syncLegacyViewsLocked(target.MatchDate)
+	} else {
+		day = m.state.MatchDay
+		date = m.state.MatchDate
+		m.state.Confirmed = false
+		m.state.ConfirmedBy = ""
+		m.state.ConfirmedAt = nil
+		m.state.CourtBooked = ""
+	}
 	m.saveStateLocked()
 	m.mu.Unlock()
 
@@ -1272,10 +1650,28 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string) (str
 
 // TriggerReminder compiles summary of attendance and sends a 1-hour pre-match reminder.
 func (m *Manager) TriggerReminder(ctx context.Context, now time.Time) error {
+	now = now.In(m.cfg.Timezone)
+	todayStr := now.Format("02/01/2006")
+
 	m.mu.Lock()
+	m.ensureSessionsLocked()
+	targetDate := m.state.MatchDate
+	var target *MatchSession
+	if s := m.state.Sessions[todayStr]; s != nil {
+		target = s
+		targetDate = todayStr
+	} else if targetDate != "" {
+		target = m.state.Sessions[targetDate]
+	}
+
 	confirmed := m.state.Confirmed
 	mTime := m.state.MatchTime
 	mDay := m.state.MatchDay
+	if target != nil {
+		confirmed = target.Confirmed
+		mTime = target.MatchTime
+		mDay = target.MatchDay
+	}
 	m.mu.Unlock()
 
 	detectedTime := mTime
@@ -1290,15 +1686,38 @@ func (m *Manager) TriggerReminder(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	return m.TriggerReminderWithTime(ctx, now, detectedTime, foundTime)
+	return m.TriggerReminderForSession(ctx, now, targetDate, detectedTime, foundTime)
 }
 
-// TriggerReminderWithTime sends the reminder using the detected match time.
+// TriggerReminderWithTime sends the reminder for the active match using the detected match time.
 func (m *Manager) TriggerReminderWithTime(ctx context.Context, now time.Time, matchTimeStr string, isExplicitTime bool) error {
 	m.mu.Lock()
+	targetDate := m.state.MatchDate
+	m.mu.Unlock()
+	return m.TriggerReminderForSession(ctx, now, targetDate, matchTimeStr, isExplicitTime)
+}
+
+// TriggerReminderForSession sends the reminder for a specific match date session.
+func (m *Manager) TriggerReminderForSession(ctx context.Context, now time.Time, targetDate string, matchTimeStr string, isExplicitTime bool) error {
+	m.mu.Lock()
+	m.ensureSessionsLocked()
+	var sess *MatchSession
+	if targetDate != "" {
+		sess = m.state.Sessions[targetDate]
+	}
+	if sess == nil && m.state.MatchDate != "" {
+		sess = m.state.Sessions[m.state.MatchDate]
+	}
+
 	matchDay := m.state.MatchDay
 	matchDate := m.state.MatchDate
 	courtBooked := m.state.CourtBooked
+	if sess != nil {
+		matchDay = sess.MatchDay
+		matchDate = sess.MatchDate
+		courtBooked = sess.CourtBooked
+	}
+	summary := m.summarizeSessionLocked(sess)
 	m.mu.Unlock()
 
 	if matchDay == "" {
@@ -1306,7 +1725,6 @@ func (m *Manager) TriggerReminderWithTime(ctx context.Context, now time.Time, ma
 		matchDate = now.Format("02/01/2006")
 	}
 
-	summary := m.SummarizeMessages(ctx)
 	tag := "@" + m.cfg.RoleName
 
 	var sb strings.Builder
@@ -1361,34 +1779,59 @@ func (m *Manager) TriggerReminderWithTime(ctx context.Context, now time.Time, ma
 	return err
 }
 
-// SummarizeMessages gathers attendance strictly from reactions and confirmed court info.
-func (m *Manager) SummarizeMessages(ctx context.Context) SummaryResult {
-	m.mu.Lock()
+func (m *Manager) summarizeSessionLocked(sess *MatchSession) SummaryResult {
 	var going []string
 	totalSlots := 0
+	var notGoing []string
+	var isConfirmed bool
+	var confirmedCourt string
 
-	// 1. Attendance strictly from reactions
-	if len(m.state.GoingParticipants) > 0 {
-		for _, p := range m.state.GoingParticipants {
-			disp := m.ResolveDisplayName(p.UserID, p.Username)
-			if disp == "" {
-				disp = m.ResolveDisplayName(p.UserID, p.DisplayName)
-			}
-			if disp == "" {
-				disp = p.Username
-			}
-			if disp == "" {
-				disp = p.UserID
-			}
+	if sess != nil {
+		for _, p := range m.sessionParticipantsLocked(sess) {
 			if p.Slots > 1 {
-				going = append(going, fmt.Sprintf("%s (%d slot)", disp, p.Slots))
+				going = append(going, fmt.Sprintf("%s (%d slot)", p.Username, p.Slots))
 			} else {
-				going = append(going, disp)
+				going = append(going, p.Username)
 			}
 			totalSlots += p.Slots
 		}
-	} else if len(m.state.ReactionsGoing) > 0 {
-		for uid, uname := range m.state.ReactionsGoing {
+		notGoing = m.sessionAbsenteesLocked(sess)
+		isConfirmed = sess.Confirmed
+		confirmedCourt = strings.TrimSpace(sess.CourtBooked)
+	} else {
+		if len(m.state.GoingParticipants) > 0 {
+			for _, p := range m.state.GoingParticipants {
+				disp := m.ResolveDisplayName(p.UserID, p.Username)
+				if disp == "" {
+					disp = m.ResolveDisplayName(p.UserID, p.DisplayName)
+				}
+				if disp == "" {
+					disp = p.Username
+				}
+				if disp == "" {
+					disp = p.UserID
+				}
+				if p.Slots > 1 {
+					going = append(going, fmt.Sprintf("%s (%d slot)", disp, p.Slots))
+				} else {
+					going = append(going, disp)
+				}
+				totalSlots += p.Slots
+			}
+		} else {
+			for uid, uname := range m.state.ReactionsGoing {
+				disp := m.ResolveDisplayName(uid, uname)
+				if disp == "" {
+					disp = uname
+				}
+				if disp == "" {
+					disp = uid
+				}
+				going = append(going, disp)
+				totalSlots++
+			}
+		}
+		for uid, uname := range m.state.ReactionsNotGoing {
 			disp := m.ResolveDisplayName(uid, uname)
 			if disp == "" {
 				disp = uname
@@ -1396,56 +1839,40 @@ func (m *Manager) SummarizeMessages(ctx context.Context) SummaryResult {
 			if disp == "" {
 				disp = uid
 			}
-			going = append(going, disp)
-			totalSlots++
+			notGoing = append(notGoing, disp)
 		}
-	}
-
-	var notGoing []string
-	for uid, uname := range m.state.ReactionsNotGoing {
-		disp := m.ResolveDisplayName(uid, uname)
-		if disp == "" {
-			disp = uname
-		}
-		if disp == "" {
-			disp = uid
-		}
-		notGoing = append(notGoing, disp)
-	}
-
-	isConfirmed := m.state.Confirmed
-	confirmedCourt := strings.TrimSpace(m.state.CourtBooked)
-	m.mu.Unlock()
-
-	sort.Strings(going)
-	sort.Strings(notGoing)
-
-	// If match has already been confirmed by admin, attendance is strictly from reactions
-	// and court is already locked in.
-	if isConfirmed {
-		court := confirmedCourt
-		if court == "" {
-			court = "Sẽ cập nhật trước giờ đánh"
-		}
-		return SummaryResult{
-			Going:      going,
-			TotalSlots: totalSlots,
-			NotGoing:   notGoing,
-			CourtInfo:  court,
-		}
+		isConfirmed = m.state.Confirmed
+		confirmedCourt = strings.TrimSpace(m.state.CourtBooked)
+		sort.Strings(going)
+		sort.Strings(notGoing)
 	}
 
 	courtInfo := confirmedCourt
 	if courtInfo == "" {
-		courtInfo = "Chưa có thông tin sân"
+		if isConfirmed {
+			courtInfo = "Sẽ cập nhật trước giờ đánh"
+		} else {
+			courtInfo = "Chưa có thông tin sân"
+		}
 	}
-
 	return SummaryResult{
 		Going:      going,
 		TotalSlots: totalSlots,
 		NotGoing:   notGoing,
 		CourtInfo:  courtInfo,
 	}
+}
+
+// SummarizeMessages gathers attendance strictly from reactions and confirmed court info.
+func (m *Manager) SummarizeMessages(ctx context.Context) SummaryResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureSessionsLocked()
+	var sess *MatchSession
+	if m.state.MatchDate != "" {
+		sess = m.state.Sessions[m.state.MatchDate]
+	}
+	return m.summarizeSessionLocked(sess)
 }
 
 func parseAIConfirmJSON(rawContent string) (court, matchTime, matchDate string, err error) {
@@ -1692,177 +2119,136 @@ func (m *Manager) GetSummary(ctx context.Context) string {
 // GetSummaryWithArgs returns the summary, optionally filtering by date keywords (e.g. "hom nay", "t6", "t7", "prev").
 func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.ensureSessionsLocked()
 	now := time.Now().In(m.cfg.Timezone)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
-	todayStr := now.Format("02/01/2006")
 	lowArgs := strings.ToLower(strings.TrimSpace(args))
 
-	prevDay := m.state.PreviousMatchDay
-	prevDate := m.state.PreviousMatchDate
-	prevParticipants := append([]Participant(nil), m.state.PreviousMatchParticipants...)
-
-	matchDateStr := m.state.MatchDate
-	isAfterToday := func(dateStr string) bool {
-		if dateStr == "" {
-			return false
-		}
-		t, err := time.ParseInLocation("02/01/2006", dateStr, m.cfg.Timezone)
-		return err == nil && t.After(today)
+	// Fallback for fresh state with unattached reactions and no MatchDate
+	if len(m.state.Sessions) == 0 {
+		summary := m.summarizeSessionLocked(nil)
+		return m.formatSessionSummaryFromParts(m.state.Confirmed, m.state.ConfirmedBy, m.state.MatchDay, m.state.MatchDate, m.state.MatchTime, m.state.CourtBooked, summary, false)
 	}
-	currentInFuture := isAfterToday(matchDateStr)
-	prevInFuture := isAfterToday(prevDate)
-	m.mu.Unlock()
+
+	sorted := m.sortedSessionsLocked()
+	activeDate := m.state.MatchDate
 
 	wantPrev := strings.Contains(lowArgs, "prev") || strings.Contains(lowArgs, "truoc") || strings.Contains(lowArgs, "trước")
-	if wantPrev && len(prevParticipants) > 0 {
-		return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+	if wantPrev {
+		for i := len(sorted) - 1; i >= 0; i-- {
+			s := sorted[i]
+			if t, ok := m.parseSessionDate(s.MatchDate); ok && t.After(today) {
+				continue
+			}
+			if s.MatchDate != activeDate || len(sorted) == 1 {
+				return m.formatSessionSummaryLocked(s, s.MatchDate != activeDate)
+			}
+		}
 	}
 
-	// If user specified a date or weekday (e.g. "hom nay", "t6", "t7", "cn", "mai", "28/11")
 	if lowArgs != "" {
 		_, targetDate, _, _, dateSpecified, err := ParseMatchSchedule(args, now, m.cfg.Timezone)
 		if err == nil && dateSpecified {
-			if matchDateStr == targetDate {
-				return m.formatActiveSummary(ctx)
-			}
-			if prevDate == targetDate {
-				return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+			if s := m.state.Sessions[targetDate]; s != nil {
+				return m.formatSessionSummaryLocked(s, s.MatchDate != activeDate)
 			}
 		}
 		if strings.Contains(lowArgs, "next") || strings.Contains(lowArgs, "tiep theo") || strings.Contains(lowArgs, "tiếp theo") {
-			if currentInFuture {
-				return m.formatActiveSummary(ctx)
-			}
-			if prevInFuture {
-				return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+			for _, s := range sorted {
+				if t, ok := m.parseSessionDate(s.MatchDate); ok && t.After(today) {
+					return m.formatSessionSummaryLocked(s, s.MatchDate != activeDate)
+				}
 			}
 		}
 	}
 
-	// Default (args == ""):
-	// If active session is in the future AND we have a previous match from today, display both!
-	if currentInFuture && prevDate == todayStr && len(prevParticipants) > 0 && lowArgs == "" {
-		prevPart := m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
-		currPart := m.formatActiveSummary(ctx)
-		return fmt.Sprintf("%s\n---\n%s", prevPart, currPart)
+	// Default (args == ""): display all today and upcoming sessions sorted chronologically
+	var upcoming []string
+	for _, s := range sorted {
+		if t, ok := m.parseSessionDate(s.MatchDate); ok && !t.Before(today) {
+			upcoming = append(upcoming, m.formatSessionSummaryLocked(s, s.MatchDate != activeDate))
+		}
 	}
-	// If active session is today AND future match is stored in PreviousMatch*, display both!
-	if matchDateStr == todayStr && prevInFuture && len(prevParticipants) > 0 && lowArgs == "" {
-		currPart := m.formatActiveSummary(ctx)
-		prevPart := m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
-		return fmt.Sprintf("%s\n---\n%s", currPart, prevPart)
-	}
-	// If active session is in the past and PreviousMatch* is today or in the future, show PreviousMatch*!
-	if matchDateStr != todayStr && !currentInFuture && (prevDate == todayStr || prevInFuture) && lowArgs == "" {
-		return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+	if len(upcoming) > 0 {
+		return strings.Join(upcoming, "\n---\n")
 	}
 
-	return m.formatActiveSummary(ctx)
+	// If all sessions are in the past, show the most recent one
+	latest := sorted[len(sorted)-1]
+	return m.formatSessionSummaryLocked(latest, latest.MatchDate != activeDate)
 }
 
-func (m *Manager) formatPreviousMatchSummary(day, date string, participants []Participant) string {
-	var sb strings.Builder
-	dayUpper := strings.ToUpper(day)
-	if dayUpper == "" {
-		dayUpper = "HÔM NAY"
-	}
-	sb.WriteString(fmt.Sprintf("📋 **TÌNH HÌNH ĐIỂM DANH - %s", dayUpper))
-	if date != "" {
-		sb.WriteString(fmt.Sprintf(" (%s)", date))
-	}
-	sb.WriteString(":**\n")
-
+func (m *Manager) formatSessionSummaryLocked(s *MatchSession, usePlusFormat bool) string {
+	participants := m.sessionParticipantsLocked(s)
 	var going []string
 	totalSlots := 0
 	for _, p := range participants {
-		disp := m.ResolveDisplayName(p.UserID, p.Username)
-		if disp == "" {
-			disp = m.ResolveDisplayName(p.UserID, p.DisplayName)
-		}
-		if disp == "" {
-			disp = p.Username
-		}
+		disp := p.Username
 		if p.Slots > 1 {
-			disp = fmt.Sprintf("%s (+%d)", disp, p.Slots-1)
+			if usePlusFormat && !s.Confirmed {
+				disp = fmt.Sprintf("%s (+%d)", disp, p.Slots-1)
+			} else {
+				disp = fmt.Sprintf("%s (%d slot)", disp, p.Slots)
+			}
 		}
 		going = append(going, disp)
 		totalSlots += p.Slots
 	}
 	sort.Strings(going)
+	notGoing := m.sessionAbsenteesLocked(s)
 
-	if len(going) > 0 {
-		slotText := fmt.Sprintf("%d người", len(going))
-		if totalSlots > len(going) {
-			slotText = fmt.Sprintf("%d người - %d slot", len(going), totalSlots)
-		}
-		sb.WriteString(fmt.Sprintf("• ✅ **Tham gia (%s):** %s\n", slotText, strings.Join(going, ", ")))
-	} else {
-		sb.WriteString("• ✅ **Tham gia:** Chưa có ai điểm danh\n")
-	}
-
-	m.mu.Lock()
-	court := ""
-	if m.state.MatchDate == date {
-		court = m.state.CourtBooked
-	}
-	var notGoing []string
-	if m.state.PreviousMatchDate == date {
-		for uid, uname := range m.state.PreviousReactionsNotGoing {
-			disp := m.ResolveDisplayName(uid, uname)
-			if disp == "" {
-				disp = uname
-			}
-			if disp == "" {
-				disp = uid
-			}
-			notGoing = append(notGoing, disp)
+	courtInfo := strings.TrimSpace(s.CourtBooked)
+	if courtInfo == "" {
+		if s.Confirmed {
+			courtInfo = "Sẽ cập nhật trước giờ đánh"
+		} else {
+			courtInfo = "Chưa có thông tin sân"
 		}
 	}
-	m.mu.Unlock()
-	sort.Strings(notGoing)
-	if len(notGoing) > 0 {
-		sb.WriteString(fmt.Sprintf("• ❌ **Vắng mặt (%d người):** %s\n", len(notGoing), strings.Join(notGoing, ", ")))
+	sum := SummaryResult{
+		Going:      going,
+		TotalSlots: totalSlots,
+		NotGoing:   notGoing,
+		CourtInfo:  courtInfo,
 	}
-	if court != "" && !strings.EqualFold(court, "Chưa có thông tin sân") {
-		sb.WriteString(fmt.Sprintf("• 🏟️ **Sân:** %s\n", court))
-	}
-
-	return sb.String()
+	return m.formatSessionSummaryFromParts(s.Confirmed, s.ConfirmedBy, s.MatchDay, s.MatchDate, s.MatchTime, s.CourtBooked, sum, usePlusFormat && !s.Confirmed)
 }
 
-func (m *Manager) formatActiveSummary(ctx context.Context) string {
-	m.mu.Lock()
-	confirmed := m.state.Confirmed
-	confirmedBy := m.state.ConfirmedBy
-	matchDay := m.state.MatchDay
-	matchDate := m.state.MatchDate
-	matchTime := m.state.MatchTime
-	courtBooked := m.state.CourtBooked
-	m.mu.Unlock()
-
-	summary := m.SummarizeMessages(ctx)
-
+func (m *Manager) formatSessionSummaryFromParts(confirmed bool, confirmedBy, matchDay, matchDate, matchTime, courtBooked string, summary SummaryResult, compactPrevious bool) string {
 	var sb strings.Builder
-	sb.WriteString("📋 **TÌNH HÌNH ĐIỂM DANH HIỆN TẠI")
-	if matchDay != "" && matchDate != "" {
-		sb.WriteString(fmt.Sprintf(" - %s (%s)", strings.ToUpper(matchDay), matchDate))
-	}
-	sb.WriteString(":**\n")
-
-	// Status badge
-	if confirmed {
-		byStr := ""
-		if confirmedBy != "" {
-			byStr = fmt.Sprintf(" bởi @%s", confirmedBy)
+	if compactPrevious {
+		dayUpper := strings.ToUpper(matchDay)
+		if dayUpper == "" {
+			dayUpper = "HÔM NAY"
 		}
-		sb.WriteString(fmt.Sprintf("• 🟢 **Trạng thái:** **ĐÃ CHỐT LỊCH CHÍNH THỨC**%s ✅\n", byStr))
-		if matchTime != "" {
-			sb.WriteString(fmt.Sprintf("• ⏰ **Giờ đánh:** %s\n", matchTime))
+		sb.WriteString(fmt.Sprintf("📋 **TÌNH HÌNH ĐIỂM DANH - %s", dayUpper))
+		if matchDate != "" {
+			sb.WriteString(fmt.Sprintf(" (%s)", matchDate))
 		}
+		sb.WriteString(":**\n")
 	} else {
-		sb.WriteString("• 🟡 **Trạng thái:** **CHƯA CHỐT LỊCH** (Chờ Quản trị viên gõ `*confirm` để chốt) ⏳\n")
-		if matchTime != "" {
-			sb.WriteString(fmt.Sprintf("• ⏰ **Giờ dự kiến:** %s\n", matchTime))
+		sb.WriteString("📋 **TÌNH HÌNH ĐIỂM DANH HIỆN TẠI")
+		if matchDay != "" && matchDate != "" {
+			sb.WriteString(fmt.Sprintf(" - %s (%s)", strings.ToUpper(matchDay), matchDate))
+		}
+		sb.WriteString(":**\n")
+
+		if confirmed {
+			byStr := ""
+			if confirmedBy != "" {
+				byStr = fmt.Sprintf(" bởi @%s", confirmedBy)
+			}
+			sb.WriteString(fmt.Sprintf("• 🟢 **Trạng thái:** **ĐÃ CHỐT LỊCH CHÍNH THỨC**%s ✅\n", byStr))
+			if matchTime != "" {
+				sb.WriteString(fmt.Sprintf("• ⏰ **Giờ đánh:** %s\n", matchTime))
+			}
+		} else {
+			sb.WriteString("• 🟡 **Trạng thái:** **CHƯA CHỐT LỊCH** (Chờ Quản trị viên gõ `*confirm` để chốt) ⏳\n")
+			if matchTime != "" {
+				sb.WriteString(fmt.Sprintf("• ⏰ **Giờ dự kiến:** %s\n", matchTime))
+			}
 		}
 	}
 
@@ -1872,6 +2258,8 @@ func (m *Manager) formatActiveSummary(ctx context.Context) string {
 			slotText = fmt.Sprintf("%d người - %d slot", len(summary.Going), summary.TotalSlots)
 		}
 		sb.WriteString(fmt.Sprintf("• ✅ **Tham gia (%s):** %s\n", slotText, strings.Join(summary.Going, ", ")))
+	} else if compactPrevious {
+		sb.WriteString("• ✅ **Tham gia:** Chưa có ai điểm danh\n")
 	} else {
 		sb.WriteString("• ✅ **Tham gia:** Chưa có ai điểm danh (react :cong1: để tham gia nhé!)\n")
 	}
@@ -1880,13 +2268,13 @@ func (m *Manager) formatActiveSummary(ctx context.Context) string {
 		sb.WriteString(fmt.Sprintf("• ❌ **Vắng mặt (%d người):** %s\n", len(summary.NotGoing), strings.Join(summary.NotGoing, ", ")))
 	}
 
-	court := courtBooked
+	court := strings.TrimSpace(courtBooked)
 	if court == "" {
 		court = strings.TrimSpace(summary.CourtInfo)
 	}
 	if court != "" && !strings.EqualFold(court, "Chưa có thông tin sân") {
 		sb.WriteString(fmt.Sprintf("• 🏟️ **Sân:** %s\n", court))
-	} else {
+	} else if !compactPrevious {
 		if confirmed {
 			sb.WriteString("• 🏟️ **Sân:** Sẽ cập nhật trước giờ đánh\n")
 		} else {
@@ -1922,24 +2310,38 @@ func (m *Manager) GetParticipantsForMoney() (matchDay string, matchDate string, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Check if current session match date is in the future, and we have archived previous match participants
+	m.ensureSessionsLocked()
 	now := time.Now().In(m.cfg.Timezone)
-	currentMatchInFuture := false
-	if m.state.MatchDate != "" {
-		if t, err := time.ParseInLocation("02/01/2006", m.state.MatchDate, m.cfg.Timezone); err == nil {
-			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
-			if t.After(today) {
-				currentMatchInFuture = true
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
+
+	if len(m.state.Sessions) > 0 {
+		sorted := m.sortedSessionsLocked()
+		// 1. Prefer most recent session <= today that has participants
+		for i := len(sorted) - 1; i >= 0; i-- {
+			s := sorted[i]
+			if t, ok := m.parseSessionDate(s.MatchDate); ok && !t.After(today) {
+				if parts := m.sessionParticipantsLocked(s); len(parts) > 0 {
+					return s.MatchDay, s.MatchDate, parts
+				}
 			}
 		}
+		// 2. Fallback to active session if it has participants (e.g. single upcoming session)
+		if s := m.state.Sessions[m.state.MatchDate]; s != nil {
+			if parts := m.sessionParticipantsLocked(s); len(parts) > 0 {
+				return s.MatchDay, s.MatchDate, parts
+			}
+		}
+		// 3. Fallback to any other session with participants
+		for i := len(sorted) - 1; i >= 0; i-- {
+			s := sorted[i]
+			if parts := m.sessionParticipantsLocked(s); len(parts) > 0 {
+				return s.MatchDay, s.MatchDate, parts
+			}
+		}
+		return m.state.MatchDay, m.state.MatchDate, nil
 	}
 
-	// If current session is for a future match and previous match has participants, use previous match
-	if currentMatchInFuture && len(m.state.PreviousMatchParticipants) > 0 {
-		return m.state.PreviousMatchDay, m.state.PreviousMatchDate, m.state.PreviousMatchParticipants
-	}
-
-	// Otherwise, build from current session
+	// Uninitialized fallback (no MatchDate set yet)
 	var current []Participant
 	for _, p := range m.state.GoingParticipants {
 		current = append(current, p)
@@ -1949,25 +2351,16 @@ func (m *Manager) GetParticipantsForMoney() (matchDay string, matchDate string, 
 			current = append(current, Participant{UserID: uid, Username: name, Slots: 1})
 		}
 	}
-
 	if len(current) > 0 {
 		sort.Slice(current, func(i, j int) bool {
 			return current[i].Username < current[j].Username
 		})
 		return m.state.MatchDay, m.state.MatchDate, current
 	}
-
-	// Fallback to previous match if current session is empty
-	if len(m.state.PreviousMatchParticipants) > 0 {
-		return m.state.PreviousMatchDay, m.state.PreviousMatchDate, m.state.PreviousMatchParticipants
-	}
-
 	return m.state.MatchDay, m.state.MatchDate, nil
 }
 
 // resolveCustomBillMatch picks the target match day/date when custom @user participants are passed.
-// Prefers the active MatchDate if it is today or already past (including after a ConfirmMatch swap);
-// only falls back to PreviousMatchDate when the active MatchDate is strictly in the future.
 func (m *Manager) resolveCustomBillMatch() (string, string) {
 	now := time.Now().In(m.cfg.Timezone)
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.cfg.Timezone)
@@ -1975,21 +2368,22 @@ func (m *Manager) resolveCustomBillMatch() (string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	activeInFuture := false
-	if m.state.MatchDate != "" {
-		if t, err := time.ParseInLocation("02/01/2006", m.state.MatchDate, m.cfg.Timezone); err == nil {
-			activeInFuture = t.After(todayStart)
-		}
-	}
+	m.ensureSessionsLocked()
+	sorted := m.sortedSessionsLocked()
 
-	if activeInFuture && m.state.PreviousMatchDate != "" {
-		return m.state.PreviousMatchDay, m.state.PreviousMatchDate
+	// Prefer the most recent session on or before today
+	for i := len(sorted) - 1; i >= 0; i-- {
+		s := sorted[i]
+		if t, ok := m.parseSessionDate(s.MatchDate); ok && !t.After(todayStart) {
+			return s.MatchDay, s.MatchDate
+		}
 	}
 	if m.state.MatchDate != "" {
 		return m.state.MatchDay, m.state.MatchDate
 	}
-	if m.state.PreviousMatchDate != "" {
-		return m.state.PreviousMatchDay, m.state.PreviousMatchDate
+	if len(sorted) > 0 {
+		s := sorted[len(sorted)-1]
+		return s.MatchDay, s.MatchDate
 	}
 	return DayOfWeekVietnamese(now.Weekday()), now.Format("02/01/2006")
 }
@@ -2902,41 +3296,17 @@ func (m *Manager) GetUnpaidList(filter ...string) (bill *BillSession, unpaid []*
 	return bill, unpaid, totalUnpaid, nil
 }
 
-// ArchiveCurrentMatch archives current session attendance into MatchHistory if not already present.
+// ArchiveCurrentMatch archives active and past session attendance into MatchHistory.
 func (m *Manager) ArchiveCurrentMatch(now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var prev []Participant
-	for _, p := range m.state.GoingParticipants {
-		prev = append(prev, p)
+	m.ensureSessionsLocked()
+	before := len(m.state.MatchHistory)
+	for _, s := range m.sortedSessionsLocked() {
+		m.syncMatchHistoryForSessionLocked(s, now)
 	}
-	if len(prev) == 0 {
-		for uid, name := range m.state.ReactionsGoing {
-			prev = append(prev, Participant{UserID: uid, Username: name, Slots: 1})
-		}
-	}
-	if m.state.MatchDate != "" && (len(prev) > 0 || len(m.state.ReactionsNotGoing) > 0) {
-		var absentees []string
-		for _, uname := range m.state.ReactionsNotGoing {
-			absentees = append(absentees, uname)
-		}
-		sort.Strings(absentees)
-
-		for _, h := range m.state.MatchHistory {
-			if h.MatchDate == m.state.MatchDate {
-				return
-			}
-		}
-
-		m.state.MatchHistory = append(m.state.MatchHistory, MatchRecord{
-			SessionID:   m.state.SessionID,
-			MatchDay:    m.state.MatchDay,
-			MatchDate:   m.state.MatchDate,
-			Attendees:   prev,
-			Absentees:   absentees,
-			CompletedAt: now,
-		})
+	if len(m.state.MatchHistory) != before || len(m.state.Sessions) > 0 {
 		m.saveStateLocked()
 	}
 }

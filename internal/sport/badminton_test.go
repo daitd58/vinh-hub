@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1715,6 +1716,101 @@ func TestTriggerReminder_UnconfirmedFallbackTime(t *testing.T) {
 	msg := sender.lastText
 	if strings.Contains(msg, "****") || !strings.Contains(msg, "19:00 - 19:30") {
 		t.Errorf("expected fallback time 19:00 - 19:30 without blank bold markers, got:\n%s", msg)
+	}
+}
+
+func TestSessions_LegacyMigrationAndMultiSessionIndependence(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	now := time.Now().In(loc)
+	todayStr := now.Format("02/01/2006")
+	todayDay := DayOfWeekVietnamese(now.Weekday())
+	tomorrow := now.AddDate(0, 0, 1)
+	tomorrowStr := tomorrow.Format("02/01/2006")
+	tomorrowDay := DayOfWeekVietnamese(tomorrow.Weekday())
+
+	statePath := filepath.Join(t.TempDir(), "legacy_state.json")
+	legacy := AttendanceState{
+		SessionID:                 "match-" + tomorrowStr,
+		DiemDanhMessageID:         "msg-tomorrow",
+		MatchDay:                  tomorrowDay,
+		MatchDate:                 tomorrowStr,
+		MatchTime:                 "14:00",
+		ReactionsGoing:            map[string]string{"u1": "tuan"},
+		GoingParticipants:         map[string]Participant{"u1": {UserID: "u1", Username: "tuan", Slots: 1}},
+		ReactionsNotGoing:         map[string]string{"u9": "off_tomorrow"},
+		PreviousMatchDate:         todayStr,
+		PreviousMatchDay:          todayDay,
+		PreviousDiemDanhMessageID: "msg-today",
+		PreviousMatchParticipants: []Participant{{UserID: "u2", Username: "dai", Slots: 2}},
+		PreviousReactionsNotGoing: map[string]string{"u8": "off_today"},
+	}
+	raw, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal legacy state: %v", err)
+	}
+	if err := os.WriteFile(statePath, raw, 0644); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:      true,
+		ClanID:       "c1",
+		ChannelID:    "ch1",
+		AdminUserIDs: []string{"admin1"},
+		Timezone:     loc,
+		StatePath:    statePath,
+	}, sender)
+
+	// Verify both sessions migrated cleanly with isolated participants & absentees
+	if len(mgr.state.Sessions) != 2 {
+		t.Fatalf("expected 2 migrated sessions, got %d", len(mgr.state.Sessions))
+	}
+	if sToday := mgr.state.Sessions[todayStr]; sToday == nil || len(sToday.GoingParticipants) != 1 || sToday.ReactionsNotGoing["u8"] != "off_today" {
+		t.Fatalf("unexpected today session after migration: %+v", sToday)
+	}
+	if sTom := mgr.state.Sessions[tomorrowStr]; sTom == nil || len(sTom.GoingParticipants) != 1 || sTom.ReactionsNotGoing["u9"] != "off_tomorrow" {
+		t.Fatalf("unexpected tomorrow session after migration: %+v", sTom)
+	}
+
+	// Confirm BOTH today and tomorrow with distinct courts & times -> neither overwrites the other!
+	if _, err := mgr.ConfirmMatch(context.Background(), "admin1", "admin", "hom nay 19:00 Minh Hải"); err != nil {
+		t.Fatalf("ConfirmMatch today: %v", err)
+	}
+	if _, err := mgr.ConfirmMatch(context.Background(), "admin1", "admin", "ngay mai 14:00 Sân KT1"); err != nil {
+		t.Fatalf("ConfirmMatch tomorrow: %v", err)
+	}
+
+	if !mgr.state.Sessions[todayStr].Confirmed || mgr.state.Sessions[todayStr].CourtBooked != "Sân Minh Hải" {
+		t.Errorf("expected today confirmed at Sân Minh Hải, got %+v", mgr.state.Sessions[todayStr])
+	}
+	if !mgr.state.Sessions[tomorrowStr].Confirmed || mgr.state.Sessions[tomorrowStr].CourtBooked != "Sân KT1" {
+		t.Errorf("expected tomorrow confirmed at Sân KT1, got %+v", mgr.state.Sessions[tomorrowStr])
+	}
+
+	// Tick 1 hour before tomorrow's 14:00 match (even though active/confirmed may point anywhere)
+	sender.invocations = 0
+	sender.lastText = ""
+	tickTomorrow := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 13, 0, 0, 0, loc)
+	mgr.tick(context.Background(), tickTomorrow)
+	if sender.invocations != 1 || !strings.Contains(sender.lastText, "Sân KT1") || !strings.Contains(sender.lastText, tomorrowStr) {
+		t.Errorf("expected auto-reminder for tomorrow's Sân KT1 at 13:00, got inv=%d text:\n%s", sender.invocations, sender.lastText)
+	}
+
+	// Date-specific cancel cancels ONLY tomorrow while leaving today intact
+	if _, err := mgr.CancelMatch(context.Background(), "admin1", "admin", "ngay mai"); err != nil {
+		t.Fatalf("CancelMatch tomorrow: %v", err)
+	}
+	if mgr.state.Sessions[tomorrowStr].Confirmed {
+		t.Errorf("expected tomorrow session unconfirmed after CancelMatch")
+	}
+	if !mgr.state.Sessions[todayStr].Confirmed || mgr.state.Sessions[todayStr].CourtBooked != "Sân Minh Hải" {
+		t.Errorf("expected today session to remain confirmed at Sân Minh Hải, got %+v", mgr.state.Sessions[todayStr])
+	}
+
+	// Canceling an unscheduled date returns a clear error
+	if _, err := mgr.CancelMatch(context.Background(), "admin1", "admin", "20/12/2099"); err == nil {
+		t.Errorf("expected error when canceling nonexistent session date")
 	}
 }
 

@@ -303,13 +303,13 @@ func TestHandleConfirmAndCancelCommand_Permissions(t *testing.T) {
 	}
 
 	// 3. Stranger tries to cancel:
-	b.handleCancelCommand(mStranger)
+	b.handleCancelCommand(mStranger, "*cancel")
 	if !sportMgr.IsConfirmed() {
 		t.Errorf("stranger should not be able to cancel match")
 	}
 
 	// 4. Admin cancels:
-	b.handleCancelCommand(mAdmin)
+	b.handleCancelCommand(mAdmin, "*cancel")
 	if sportMgr.IsConfirmed() {
 		t.Errorf("admin cancel should set confirmed to false")
 	}
@@ -396,5 +396,11 @@ func TestMatchesCmd(t *testing.T) {
 	}
 	if !matchesCmd("*vinhhub diemdanh t7", "*diemdanh", "*vinhhub diemdanh") {
 		t.Errorf("expected '*vinhhub diemdanh t7' to match")
+	}
+	if got := stripCmdPrefix("*cancel t7", "*huylich", "*cancel", "*huy"); got != "t7" {
+		t.Errorf("stripCmdPrefix('*cancel t7') = %q, want 't7'", got)
+	}
+	if got := stripCmdPrefix("!SUMMARY hom nay", "*summary", "!summary", "/summary"); got != "hom nay" {
+		t.Errorf("stripCmdPrefix('!SUMMARY hom nay') = %q, want 'hom nay'", got)
 	}
 }

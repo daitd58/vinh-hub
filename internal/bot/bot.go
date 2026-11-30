@@ -578,6 +578,18 @@ func matchesCmd(cmd string, names ...string) bool {
 	return false
 }
 
+// stripCmdPrefix removes the first matching case-insensitive command prefix from raw text.
+func stripCmdPrefix(text string, prefixes ...string) string {
+	trimmed := strings.TrimSpace(text)
+	low := strings.ToLower(trimmed)
+	for _, pfx := range prefixes {
+		if low == pfx || strings.HasPrefix(low, pfx+" ") {
+			return strings.TrimSpace(trimmed[len(pfx):])
+		}
+	}
+	return trimmed
+}
+
 // handleMessage inspects inbound messages for commands like *quy.
 func (b *Bot) handleMessage(m *mezon.ChannelMessage) {
 	if m == nil || m.SenderID == b.cfg.BotID {
@@ -629,10 +641,8 @@ func (b *Bot) handleMessage(m *mezon.ChannelMessage) {
 		b.handleDiemDanhCommand(m, text)
 	case matchesCmd(cmd, "*confirm", "!confirm", "/confirm", "*chotlich", "!chotlich", "/chotlich", "*chot", "!chot", "/chot", "*doilich", "!doilich", "/doilich"):
 		b.handleConfirmCommand(m, text)
-	case cmd == "*huylich" || cmd == "!huylich" || cmd == "/huylich" ||
-		cmd == "*cancel" || cmd == "!cancel" || cmd == "/cancel" ||
-		cmd == "*huy" || cmd == "!huy" || cmd == "/huy":
-		b.handleCancelCommand(m)
+	case matchesCmd(cmd, "*huylich", "!huylich", "/huylich", "*cancel", "!cancel", "/cancel", "*huy", "!huy", "/huy"):
+		b.handleCancelCommand(m, text)
 	case cmd == "*nhaclich" || cmd == "!nhaclich" || cmd == "/nhaclich" ||
 		cmd == "*vinhhub nhaclich" || cmd == "!vinhhub nhaclich" || cmd == "/vinhhub nhaclich":
 		b.handleNhacLichCommand(m)
@@ -767,19 +777,27 @@ func (b *Bot) handleDiemDanhCommand(m *mezon.ChannelMessage, text string) {
 		return
 	}
 
-	args := strings.TrimSpace(text)
-	for _, pfx := range []string{"*vinhhub diemdanh", "!vinhhub diemdanh", "/vinhhub diemdanh", "*diemdanh", "!diemdanh", "/diemdanh"} {
-		if strings.HasPrefix(strings.ToLower(args), pfx) {
-			args = strings.TrimSpace(args[len(pfx):])
-			break
-		}
-	}
+	args := stripCmdPrefix(text, "*vinhhub diemdanh", "!vinhhub diemdanh", "/vinhhub diemdanh", "*diemdanh", "!diemdanh", "/diemdanh")
 
 	if err := sportMgr.TriggerDiemDanhWithArgs(context.Background(), time.Now(), args); err != nil {
 		b.logger().Error("trigger diemdanh failed", "err", err)
 		_ = b.reply(m, fmt.Sprintf("Lỗi gửi điểm danh: %v", err))
 		return
 	}
+}
+
+func (b *Bot) resolveCommandSenderName(m *mezon.ChannelMessage, sportMgr *sport.Manager) string {
+	name := sportMgr.ResolveDisplayName(m.SenderID, m.Username)
+	if name == "" {
+		name = m.ClanNick
+	}
+	if name == "" {
+		name = m.DisplayName
+	}
+	if name == "" {
+		name = m.Username
+	}
+	return name
 }
 
 func (b *Bot) handleConfirmCommand(m *mezon.ChannelMessage, text string) {
@@ -793,34 +811,19 @@ func (b *Bot) handleConfirmCommand(m *mezon.ChannelMessage, text string) {
 	}
 
 	senderID := m.SenderID
-	senderName := sportMgr.ResolveDisplayName(senderID, m.Username)
-	if senderName == "" {
-		senderName = m.ClanNick
-	}
-	if senderName == "" {
-		senderName = m.DisplayName
-	}
-	if senderName == "" {
-		senderName = m.Username
-	}
+	senderName := b.resolveCommandSenderName(m, sportMgr)
 
 	if !sportMgr.IsAdmin(senderID) {
 		_ = b.reply(m, "⛔ Bạn không có quyền chốt lịch thi đấu. Chỉ quản trị viên (@dai.trinhduc) mới có thể chốt lịch.")
 		return
 	}
 
-	args := strings.TrimSpace(text)
-	for _, pfx := range []string{
+	args := stripCmdPrefix(text,
 		"*confirm", "!confirm", "/confirm",
 		"*chotlich", "!chotlich", "/chotlich",
 		"*chot", "!chot", "/chot",
 		"*doilich", "!doilich", "/doilich",
-	} {
-		if strings.HasPrefix(strings.ToLower(args), pfx) {
-			args = strings.TrimSpace(args[len(pfx):])
-			break
-		}
-	}
+	)
 
 	if _, err := sportMgr.ConfirmMatch(context.Background(), senderID, senderName, args); err != nil {
 		_ = b.reply(m, fmt.Sprintf("⚠️ Lỗi chốt lịch: %v", err))
@@ -828,7 +831,7 @@ func (b *Bot) handleConfirmCommand(m *mezon.ChannelMessage, text string) {
 	}
 }
 
-func (b *Bot) handleCancelCommand(m *mezon.ChannelMessage) {
+func (b *Bot) handleCancelCommand(m *mezon.ChannelMessage, text string) {
 	b.mu.RLock()
 	sportMgr := b.sportMgr
 	b.mu.RUnlock()
@@ -839,23 +842,16 @@ func (b *Bot) handleCancelCommand(m *mezon.ChannelMessage) {
 	}
 
 	senderID := m.SenderID
-	senderName := sportMgr.ResolveDisplayName(senderID, m.Username)
-	if senderName == "" {
-		senderName = m.ClanNick
-	}
-	if senderName == "" {
-		senderName = m.DisplayName
-	}
-	if senderName == "" {
-		senderName = m.Username
-	}
+	senderName := b.resolveCommandSenderName(m, sportMgr)
 
 	if !sportMgr.IsAdmin(senderID) {
 		_ = b.reply(m, "⛔ Bạn không có quyền hủy lịch thi đấu. Chỉ quản trị viên (@dai.trinhduc) mới có thể hủy.")
 		return
 	}
 
-	if _, err := sportMgr.CancelMatch(context.Background(), senderID, senderName); err != nil {
+	args := stripCmdPrefix(text, "*huylich", "!huylich", "/huylich", "*cancel", "!cancel", "/cancel", "*huy", "!huy", "/huy")
+
+	if _, err := sportMgr.CancelMatch(context.Background(), senderID, senderName, args); err != nil {
 		_ = b.reply(m, fmt.Sprintf("⚠️ Lỗi hủy lịch: %v", err))
 		return
 	}
@@ -891,13 +887,7 @@ func (b *Bot) handleSummaryCommand(m *mezon.ChannelMessage, text string) {
 		return
 	}
 
-	args := strings.TrimSpace(text)
-	for _, pfx := range []string{"*vinhhub summary", "!vinhhub summary", "/vinhhub summary", "*summary", "!summary", "/summary"} {
-		if strings.HasPrefix(strings.ToLower(args), pfx) {
-			args = strings.TrimSpace(args[len(pfx):])
-			break
-		}
-	}
+	args := stripCmdPrefix(text, "*vinhhub summary", "!vinhhub summary", "/vinhhub summary", "*summary", "!summary", "/summary")
 
 	sum := sportMgr.GetSummaryWithArgs(context.Background(), args)
 	_ = b.reply(m, sum)
@@ -1159,6 +1149,86 @@ func parseCommandTagsAndExpr(rawText, cmdPrefix string, mentions []mezon.Mention
 	return expr, participants
 }
 
+func formatBillTitle(bill *sport.BillSession) string {
+	billCode := bill.BillCode
+	if billCode == "" {
+		billCode = fmt.Sprintf("CL%d", bill.BillNumber)
+	}
+	title := "🏸 **[CHIA TIỀN CẦU LÔNG"
+	if bill.MatchDay != "" && bill.MatchDate != "" {
+		title += fmt.Sprintf(" - %s (%s)", strings.ToUpper(bill.MatchDay), bill.MatchDate)
+	}
+	return title + fmt.Sprintf("]** • **Mã: %s**", billCode)
+}
+
+func (b *Bot) sendBillMessage(m *mezon.ChannelMessage, sportMgr *sport.Manager, bill *sport.BillSession, headerText string) {
+	billCode := bill.BillCode
+	if billCode == "" {
+		billCode = fmt.Sprintf("CL%d", bill.BillNumber)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(headerText)
+	sb.WriteString("📋 **Danh sách thanh toán:**\n")
+
+	var sortedItems []*sport.BillItem
+	for _, item := range bill.Items {
+		sortedItems = append(sortedItems, item)
+	}
+	sort.Slice(sortedItems, func(i, j int) bool {
+		return sortedItems[i].Username < sortedItems[j].Username
+	})
+
+	var mentions []mezon.Mention
+	for _, item := range sortedItems {
+		nameToDisplay := item.Username
+		if sportMgr != nil {
+			nameToDisplay = sportMgr.ResolveDisplayName(item.UserID, item.Username)
+		}
+		sb.WriteString(fmt.Sprintf("• @%s (%d slot): **%s VNĐ**\n", nameToDisplay, item.Slots, fund.FormatVND(item.Amount)))
+		mentions = append(mentions, mezon.Mention{
+			UserID:   item.UserID,
+			Username: nameToDisplay,
+		})
+	}
+
+	syntaxExample := fmt.Sprintf("%s <tên>", billCode)
+	sb.WriteString(fmt.Sprintf("\n📝 **Nội dung chuyển khoản:** `%s` (Ví dụ: `%s dai.trinhduc`)\n", syntaxExample, billCode))
+	sb.WriteString(fmt.Sprintf("👉 Mọi người quét mã QR bên dưới để thanh toán nhé!\n*(React :checked: hoặc :check: vào tin nhắn này hoặc gõ `*paid %s` sau khi đã chuyển khoản)* 🏸🔥", bill.ID))
+
+	qrURL := sportMgr.GetPaymentQR()
+	signedQRURL := qrURL
+	if b.client != nil {
+		if s, err := vinhhub.SignCDNURL(b.client, qrURL); err == nil && s != "" {
+			signedQRURL = s
+		}
+	}
+
+	opts := &mezon.SendOptions{Mentions: mentions}
+	if signedQRURL != "" {
+		opts.Attachments = []mezon.Attachment{
+			{
+				Filename: "",
+				Filetype: "image/png",
+				URL:      signedQRURL,
+				Width:    947,
+				Height:   2048,
+			},
+		}
+	}
+
+	sentMsgID, err := b.replyWithOptionsGetID(m, sb.String(), opts)
+	if err != nil {
+		b.logger().Error("failed to send bill message", "err", err)
+		_ = b.reply(m, fmt.Sprintf("⚠️ Gửi bảng chia tiền thất bại: %v", err))
+		return
+	}
+	if sentMsgID != "" {
+		sportMgr.SetCurrentBillMessageID(sentMsgID)
+		_ = b.ReactToMessage(context.Background(), m.ChannelID, sentMsgID, ":checked:")
+	}
+}
+
 func (b *Bot) handleSplitCommand(m *mezon.ChannelMessage, rawText string) {
 	b.mu.RLock()
 	sportMgr := b.sportMgr
@@ -1187,20 +1257,8 @@ func (b *Bot) handleSplitCommand(m *mezon.ChannelMessage, rawText string) {
 		return
 	}
 
-	billCode := bill.BillCode
-	if billCode == "" {
-		billCode = fmt.Sprintf("CL%d", bill.BillNumber)
-	}
-
-	title := "🏸 **[CHIA TIỀN CẦU LÔNG"
-	if bill.MatchDay != "" && bill.MatchDate != "" {
-		title += fmt.Sprintf(" - %s (%s)", strings.ToUpper(bill.MatchDay), bill.MatchDate)
-	}
-	title += fmt.Sprintf("]** • **Mã: %s**", billCode)
-
 	var sb strings.Builder
-	sb.WriteString(title + "\n\n")
-
+	sb.WriteString(formatBillTitle(bill) + "\n\n")
 	sb.WriteString("📊 **Chi tiết chi phí:**\n")
 	sb.WriteString(fmt.Sprintf("• 🏟️ Tiền sân: **%s VNĐ**\n", fund.FormatVND(breakdown.CourtFee)))
 	if breakdown.ShuttleFee > 0 {
@@ -1215,68 +1273,7 @@ func (b *Bot) handleSplitCommand(m *mezon.ChannelMessage, rawText string) {
 	sb.WriteString(fmt.Sprintf("👥 Số người tham gia: **%d người** (**%d slot**)\n", len(bill.Items), bill.TotalSlots))
 	sb.WriteString(fmt.Sprintf("💵 Đơn giá: **%s VNĐ/slot** *(đã làm tròn)*\n\n", fund.FormatVND(bill.SlotPrice)))
 
-	sb.WriteString("📋 **Danh sách thanh toán:**\n")
-	var mentions []mezon.Mention
-	var sortedItems []*sport.BillItem
-	for _, item := range bill.Items {
-		sortedItems = append(sortedItems, item)
-	}
-	sort.Slice(sortedItems, func(i, j int) bool {
-		return sortedItems[i].Username < sortedItems[j].Username
-	})
-
-	for _, item := range sortedItems {
-		slotText := fmt.Sprintf("%d slot", item.Slots)
-		nameToDisplay := item.Username
-		if sportMgr != nil {
-			nameToDisplay = sportMgr.ResolveDisplayName(item.UserID, item.Username)
-		}
-		tag := "@" + nameToDisplay
-		sb.WriteString(fmt.Sprintf("• %s (%s): **%s VNĐ**\n", tag, slotText, fund.FormatVND(item.Amount)))
-		mentions = append(mentions, mezon.Mention{
-			UserID:   item.UserID,
-			Username: nameToDisplay,
-		})
-	}
-
-	syntaxExample := fmt.Sprintf("%s <tên>", billCode)
-	sb.WriteString(fmt.Sprintf("\n📝 **Nội dung chuyển khoản:** `%s` (Ví dụ: `%s dai.trinhduc`)\n", syntaxExample, billCode))
-	sb.WriteString(fmt.Sprintf("👉 Mọi người quét mã QR bên dưới để thanh toán nhé!\n*(React :checked: hoặc :check: vào tin nhắn này hoặc gõ `*paid %s` sau khi đã chuyển khoản)* 🏸🔥", bill.ID))
-
-	qrURL := sportMgr.GetPaymentQR()
-	signedQRURL := qrURL
-	if b.client != nil {
-		if s, err := vinhhub.SignCDNURL(b.client, qrURL); err == nil && s != "" {
-			signedQRURL = s
-		}
-	}
-
-	opts := &mezon.SendOptions{
-		Mentions: mentions,
-	}
-
-	if signedQRURL != "" {
-		opts.Attachments = []mezon.Attachment{
-			{
-				Filename: "",
-				Filetype: "image/png",
-				URL:      signedQRURL,
-				Width:    947,
-				Height:   2048,
-			},
-		}
-	}
-
-	sentMsgID, err := b.replyWithOptionsGetID(m, sb.String(), opts)
-	if err != nil {
-		b.logger().Error("failed to send split message", "err", err)
-		_ = b.reply(m, fmt.Sprintf("⚠️ Gửi bảng chia tiền thất bại: %v", err))
-		return
-	}
-	if sentMsgID != "" {
-		sportMgr.SetCurrentBillMessageID(sentMsgID)
-		_ = b.ReactToMessage(context.Background(), m.ChannelID, sentMsgID, ":checked:")
-	}
+	b.sendBillMessage(m, sportMgr, bill, sb.String())
 }
 
 func (b *Bot) handleMoneyCommand(m *mezon.ChannelMessage, rawText string) {
@@ -1320,86 +1317,13 @@ func (b *Bot) handleMoneyCommand(m *mezon.ChannelMessage, rawText string) {
 		return
 	}
 
-	billCode := bill.BillCode
-	if billCode == "" {
-		billCode = fmt.Sprintf("CL%d", bill.BillNumber)
-	}
-
-	title := "🏸 **[CHIA TIỀN CẦU LÔNG"
-	if bill.MatchDay != "" && bill.MatchDate != "" {
-		title += fmt.Sprintf(" - %s (%s)", strings.ToUpper(bill.MatchDay), bill.MatchDate)
-	}
-	title += fmt.Sprintf("]** • **Mã: %s**", billCode)
-
 	var sb strings.Builder
-	sb.WriteString(title + "\n\n")
+	sb.WriteString(formatBillTitle(bill) + "\n\n")
 	sb.WriteString(fmt.Sprintf("📊 **Tổng kết buổi đánh:** %d người (**%d slot**)\n", len(bill.Items), bill.TotalSlots))
 	sb.WriteString(fmt.Sprintf("💵 **Số tiền mỗi slot:** **%s VNĐ**\n", fund.FormatVND(bill.SlotPrice)))
 	sb.WriteString(fmt.Sprintf("💰 **Tổng cộng:** **%s VNĐ**\n\n", fund.FormatVND(bill.TotalAmount)))
-	sb.WriteString("📋 **Danh sách thanh toán:**\n")
 
-	var mentions []mezon.Mention
-	var sortedItems []*sport.BillItem
-	for _, item := range bill.Items {
-		sortedItems = append(sortedItems, item)
-	}
-	sort.Slice(sortedItems, func(i, j int) bool {
-		return sortedItems[i].Username < sortedItems[j].Username
-	})
-
-	for _, item := range sortedItems {
-		slotText := fmt.Sprintf("%d slot", item.Slots)
-		nameToDisplay := item.Username
-		if sportMgr != nil {
-			nameToDisplay = sportMgr.ResolveDisplayName(item.UserID, item.Username)
-		}
-		tag := "@" + nameToDisplay
-		sb.WriteString(fmt.Sprintf("• %s (%s): **%s VNĐ**\n", tag, slotText, fund.FormatVND(item.Amount)))
-
-		mentions = append(mentions, mezon.Mention{
-			UserID:   item.UserID,
-			Username: nameToDisplay,
-		})
-	}
-
-	syntaxExample := fmt.Sprintf("%s <tên>", billCode)
-	sb.WriteString(fmt.Sprintf("\n📝 **Nội dung chuyển khoản:** `%s` (Ví dụ: `%s dai.trinhduc`)\n", syntaxExample, billCode))
-	sb.WriteString(fmt.Sprintf("👉 Mọi người quét mã QR bên dưới để thanh toán nhé!\n*(React :checked: hoặc :check: vào tin nhắn này hoặc gõ `*paid %s` sau khi đã chuyển khoản)* 🏸🔥", bill.ID))
-
-	qrURL := sportMgr.GetPaymentQR()
-	signedQRURL := qrURL
-	if b.client != nil {
-		if s, err := vinhhub.SignCDNURL(b.client, qrURL); err == nil && s != "" {
-			signedQRURL = s
-		}
-	}
-
-	opts := &mezon.SendOptions{
-		Mentions: mentions,
-	}
-
-	if signedQRURL != "" {
-		opts.Attachments = []mezon.Attachment{
-			{
-				Filename: "",
-				Filetype: "image/png",
-				URL:      signedQRURL,
-				Width:    947,
-				Height:   2048,
-			},
-		}
-	}
-
-	sentMsgID, err := b.replyWithOptionsGetID(m, sb.String(), opts)
-	if err != nil {
-		b.logger().Error("failed to send money split message", "err", err)
-		_ = b.reply(m, fmt.Sprintf("⚠️ Gửi bảng chia tiền thất bại: %v", err))
-		return
-	}
-	if sentMsgID != "" {
-		sportMgr.SetCurrentBillMessageID(sentMsgID)
-		_ = b.ReactToMessage(context.Background(), m.ChannelID, sentMsgID, ":checked:")
-	}
+	b.sendBillMessage(m, sportMgr, bill, sb.String())
 }
 
 func isBillFilter(s string) bool {
@@ -1877,11 +1801,11 @@ func (b *Bot) handleHelpCommand(m *mezon.ChannelMessage) {
 		"• `*register vinhhub <link>`: Cập nhật ảnh menu mới\n" +
 		"• `*delete vinhhub`: Khôi phục ảnh menu mặc định\n\n" +
 		"🏸 **Cầu lông & Thể thao:**\n" +
-		"• `*diemdanh [ngày/thứ] [giờ]`: Mở điểm danh linh hoạt (ví dụ: `*diemdanh`, `*diemdanh toi nay 19:30`, `*diemdanh t4 19:00`)\n" +
-		"• `*confirm [giờ/sân]` (hoặc `*chotlich`): Admin chốt lịch chính thức để bot nhắc lịch (ví dụ: `*confirm 19:30 san 3`)\n" +
-		"• `*huylich` (hoặc `*cancel`): Admin hủy lịch nếu không đánh hoặc đổi ý\n" +
+		"• `*diemdanh [ngày/thứ] [giờ] [sân]`: Mở điểm danh linh hoạt (ví dụ: `*diemdanh`, `*diemdanh toi nay 19:30`, `*diemdanh t7 14:00`)\n" +
+		"• `*confirm [ngày] [giờ] [sân]` (hoặc `*chotlich`): Admin chốt lịch chính thức để bot nhắc lịch (ví dụ: `*confirm hom nay 19:00 Minh Hải`)\n" +
+		"• `*huylich [ngày]` (hoặc `*cancel [ngày]`): Admin hủy lịch buổi đánh cụ thể hoặc buổi hiện tại\n" +
 		"• `*nhaclich`: Nhắc lịch trước giờ đánh & tóm tắt ai đi ai nghỉ, sân nào\n" +
-		"• `*summary`: Xem nhanh trạng thái chốt lịch, danh sách tham gia và sân bãi\n" +
+		"• `*summary [hom nay|t6|t7|next|prev]`: Xem trạng thái chốt lịch, danh sách tham gia và sân bãi\n" +
 		"• `*split <công_thức> [tag]`: Chia tiền sân + cầu (ví dụ: `*split 360k + 26*9 @user1 @user2` hoặc tự động lấy từ điểm danh)\n" +
 		"• `*money <số_tiền> [tag]`: Chia tiền theo slot cố định (ví dụ: `*money 45k @user1 @user2`)\n" +
 		"• `*paid [mã/ngày]`: Tự đánh dấu đã thanh toán (admin có thể tag thêm người khác để xác nhận hộ)\n" +
