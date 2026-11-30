@@ -1642,32 +1642,29 @@ func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 	prevInFuture := isAfterToday(prevDate)
 	m.mu.Unlock()
 
-	wantToday := strings.Contains(lowArgs, "hom nay") || strings.Contains(lowArgs, "hôm nay") ||
-		strings.Contains(lowArgs, "nay") || strings.Contains(lowArgs, "toi nay") || strings.Contains(lowArgs, "tối nay") ||
-		strings.Contains(lowArgs, "prev") || strings.Contains(lowArgs, "truoc") || strings.Contains(lowArgs, "trước") ||
-		strings.Contains(lowArgs, "t6") || strings.Contains(lowArgs, "thứ 6") || strings.Contains(lowArgs, "thứ sáu")
-
-	wantFuture := strings.Contains(lowArgs, "t7") || strings.Contains(lowArgs, "thứ 7") || strings.Contains(lowArgs, "thứ bảy") ||
-		strings.Contains(lowArgs, "mai") || strings.Contains(lowArgs, "ngày mai") || strings.Contains(lowArgs, "ngay mai") ||
-		strings.Contains(lowArgs, "next") || strings.Contains(lowArgs, "tiep theo") || strings.Contains(lowArgs, "tiếp theo")
-
-	// If user explicitly asks for today / previous match
-	if wantToday {
-		if matchDateStr == todayStr {
-			return m.formatActiveSummary(ctx)
-		}
-		if len(prevParticipants) > 0 && (prevDate == todayStr || strings.Contains(lowArgs, "prev") || strings.Contains(lowArgs, "truoc") || strings.Contains(lowArgs, "trước")) {
-			return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
-		}
+	wantPrev := strings.Contains(lowArgs, "prev") || strings.Contains(lowArgs, "truoc") || strings.Contains(lowArgs, "trước")
+	if wantPrev && len(prevParticipants) > 0 {
+		return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
 	}
 
-	// If user explicitly asks for future match (e.g. *summary t7)
-	if wantFuture {
-		if currentInFuture {
-			return m.formatActiveSummary(ctx)
+	// If user specified a date or weekday (e.g. "hom nay", "t6", "t7", "cn", "mai", "28/11")
+	if lowArgs != "" {
+		_, targetDate, _, _, dateSpecified, err := ParseMatchSchedule(args, now, m.cfg.Timezone)
+		if err == nil && dateSpecified {
+			if matchDateStr == targetDate {
+				return m.formatActiveSummary(ctx)
+			}
+			if prevDate == targetDate {
+				return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+			}
 		}
-		if prevInFuture && len(prevParticipants) > 0 {
-			return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+		if strings.Contains(lowArgs, "next") || strings.Contains(lowArgs, "tiep theo") || strings.Contains(lowArgs, "tiếp theo") {
+			if currentInFuture {
+				return m.formatActiveSummary(ctx)
+			}
+			if prevInFuture {
+				return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
+			}
 		}
 	}
 
@@ -1683,6 +1680,10 @@ func (m *Manager) GetSummaryWithArgs(ctx context.Context, args string) string {
 		currPart := m.formatActiveSummary(ctx)
 		prevPart := m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
 		return fmt.Sprintf("%s\n---\n%s", currPart, prevPart)
+	}
+	// If active session is in the past and PreviousMatch* is today or in the future, show PreviousMatch*!
+	if matchDateStr != todayStr && !currentInFuture && (prevDate == todayStr || prevInFuture) && lowArgs == "" {
+		return m.formatPreviousMatchSummary(prevDay, prevDate, prevParticipants)
 	}
 
 	return m.formatActiveSummary(ctx)

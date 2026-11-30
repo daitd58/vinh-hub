@@ -1289,45 +1289,48 @@ func TestSummaryWithArgs_TodayAndFutureDistinction(t *testing.T) {
 
 	now := time.Now().In(loc)
 	todayStr := now.Format("02/01/2006")
+	todayDay := DayOfWeekVietnamese(now.Weekday())
+	tomorrow := now.AddDate(0, 0, 1)
+	tomorrowDay := DayOfWeekVietnamese(tomorrow.Weekday())
 
-	// Set previous match as today (e.g. Friday), and current session as Saturday (future)
+	// Set previous match as today, and current session as tomorrow (future)
 	mgr.state.PreviousMatchDate = todayStr
-	mgr.state.PreviousMatchDay = "Thứ Sáu"
+	mgr.state.PreviousMatchDay = todayDay
 	mgr.state.PreviousMatchParticipants = []Participant{
 		{UserID: "u1", Username: "dai.trinhduc", Slots: 2},
 		{UserID: "u2", Username: "nam.nguyen", Slots: 1},
 	}
 
-	mgr.state.MatchDate = now.AddDate(0, 0, 1).Format("02/01/2006") // Saturday
-	mgr.state.MatchDay = "Thứ Bảy"
+	mgr.state.MatchDate = tomorrow.Format("02/01/2006")
+	mgr.state.MatchDay = tomorrowDay
 	mgr.state.GoingParticipants = make(map[string]Participant)
 	mgr.state.ReactionsGoing = make(map[string]string)
 
 	// 1. Default *summary should display BOTH today and future
 	sumBoth := mgr.GetSummary(context.Background())
-	if !strings.Contains(sumBoth, "THỨ SÁU") || !strings.Contains(sumBoth, "dai.trinhduc (+1)") {
+	if !strings.Contains(sumBoth, strings.ToUpper(todayDay)) || !strings.Contains(sumBoth, "dai.trinhduc (+1)") {
 		t.Errorf("expected today's match in summary, got:\n%s", sumBoth)
 	}
-	if !strings.Contains(sumBoth, "THỨ BẢY") {
-		t.Errorf("expected Saturday's match in summary, got:\n%s", sumBoth)
+	if !strings.Contains(sumBoth, strings.ToUpper(tomorrowDay)) {
+		t.Errorf("expected tomorrow's match in summary, got:\n%s", sumBoth)
 	}
 
 	// 2. *summary hom nay should display today's match only
 	sumToday := mgr.GetSummaryWithArgs(context.Background(), "hom nay")
-	if !strings.Contains(sumToday, "THỨ SÁU") || !strings.Contains(sumToday, "dai.trinhduc (+1)") {
+	if !strings.Contains(sumToday, strings.ToUpper(todayDay)) || !strings.Contains(sumToday, "dai.trinhduc (+1)") {
 		t.Errorf("expected today's match in sumToday, got:\n%s", sumToday)
 	}
-	if strings.Contains(sumToday, "THỨ BẢY") {
-		t.Errorf("did not expect Saturday in sumToday, got:\n%s", sumToday)
+	if strings.Contains(sumToday, strings.ToUpper(tomorrowDay)) {
+		t.Errorf("did not expect tomorrow in sumToday, got:\n%s", sumToday)
 	}
 
-	// 3. *summary t7 should display Saturday's match only
-	sumT7 := mgr.GetSummaryWithArgs(context.Background(), "t7")
-	if !strings.Contains(sumT7, "THỨ BẢY") {
-		t.Errorf("expected Saturday in sumT7, got:\n%s", sumT7)
+	// 3. *summary ngay mai should display tomorrow's match only
+	sumTomorrow := mgr.GetSummaryWithArgs(context.Background(), "ngay mai")
+	if !strings.Contains(sumTomorrow, strings.ToUpper(tomorrowDay)) {
+		t.Errorf("expected tomorrow in sumTomorrow, got:\n%s", sumTomorrow)
 	}
-	if strings.Contains(sumT7, "THỨ SÁU") {
-		t.Errorf("did not expect Friday in sumT7, got:\n%s", sumT7)
+	if strings.Contains(sumTomorrow, strings.ToUpper(todayDay)) {
+		t.Errorf("did not expect today in sumTomorrow, got:\n%s", sumTomorrow)
 	}
 
 	// 4. ConfirmMatch for today restores previous participants
@@ -1335,8 +1338,8 @@ func TestSummaryWithArgs_TodayAndFutureDistinction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConfirmMatch failed: %v", err)
 	}
-	if mgr.state.MatchDate != todayStr || mgr.state.MatchDay != "Thứ Sáu" {
-		t.Errorf("expected MatchDate to be today %s, got %s", todayStr, mgr.state.MatchDate)
+	if mgr.state.MatchDate != todayStr || mgr.state.MatchDay != todayDay {
+		t.Errorf("expected MatchDate to be today %s (%s), got %s (%s)", todayStr, todayDay, mgr.state.MatchDate, mgr.state.MatchDay)
 	}
 	if len(mgr.state.GoingParticipants) != 2 {
 		t.Errorf("expected 2 participants restored, got %d", len(mgr.state.GoingParticipants))
@@ -1413,12 +1416,15 @@ func TestConfirmMatch_SwapsParticipantsWhenConfirmingPreviousMatchDate(t *testin
 
 	now := time.Now().In(loc)
 	todayStr := now.Format("02/01/2006")
-	tomorrowStr := now.AddDate(0, 0, 1).Format("02/01/2006")
+	todayDay := DayOfWeekVietnamese(now.Weekday())
+	tomorrow := now.AddDate(0, 0, 1)
+	tomorrowStr := tomorrow.Format("02/01/2006")
+	tomorrowDay := DayOfWeekVietnamese(tomorrow.Weekday())
 
-	// Today (Friday) archived with 4 people, 6 slots
+	// Today archived with 4 people, 6 slots
 	mgr.state.PreviousDiemDanhMessageID = "msg-fri"
 	mgr.state.PreviousMatchDate = todayStr
-	mgr.state.PreviousMatchDay = "Thứ Sáu"
+	mgr.state.PreviousMatchDay = todayDay
 	mgr.state.PreviousMatchParticipants = []Participant{
 		{UserID: "u1", Username: "dai.trinhduc", Slots: 2},
 		{UserID: "u2", Username: "don.nguyenthanh", Slots: 1},
@@ -1426,10 +1432,10 @@ func TestConfirmMatch_SwapsParticipantsWhenConfirmingPreviousMatchDate(t *testin
 		{UserID: "u4", Username: "tai.cumanhtuan", Slots: 1},
 	}
 
-	// Tomorrow (Saturday) active with 3 different people
+	// Tomorrow active with 3 different people
 	mgr.state.DiemDanhMessageID = "msg-sat"
 	mgr.state.MatchDate = tomorrowStr
-	mgr.state.MatchDay = "Thứ Bảy"
+	mgr.state.MatchDay = tomorrowDay
 	mgr.state.GoingParticipants = map[string]Participant{
 		"u2": {UserID: "u2", Username: "don.nguyenthanh", Slots: 1},
 		"u3": {UserID: "u3", Username: "hau.duongphuc", Slots: 1},
@@ -1455,24 +1461,65 @@ func TestConfirmMatch_SwapsParticipantsWhenConfirmingPreviousMatchDate(t *testin
 		t.Errorf("expected active DiemDanhMessageID to be msg-fri, got %s", mgr.state.DiemDanhMessageID)
 	}
 	if len(mgr.state.PreviousMatchParticipants) != 3 || mgr.state.PreviousDiemDanhMessageID != "msg-sat" {
-		t.Errorf("expected Saturday's 3 participants preserved in PreviousMatchParticipants, got %+v", mgr.state.PreviousMatchParticipants)
+		t.Errorf("expected tomorrow's 3 participants preserved in PreviousMatchParticipants, got %+v", mgr.state.PreviousMatchParticipants)
 	}
 
-	// Verify *summary hom nay and *summary t7 after swap
+	// Verify *summary hom nay and *summary ngay mai after swap
 	sumToday := mgr.GetSummaryWithArgs(context.Background(), "hom nay")
-	if !strings.Contains(sumToday, "THỨ SÁU") || !strings.Contains(sumToday, "4 người - 6 slot") || !strings.Contains(sumToday, "Sân Minh Hải") {
-		t.Errorf("expected Friday 4 người - 6 slot in sumToday after swap, got:\n%s", sumToday)
+	if !strings.Contains(sumToday, strings.ToUpper(todayDay)) || !strings.Contains(sumToday, "4 người - 6 slot") || !strings.Contains(sumToday, "Sân Minh Hải") {
+		t.Errorf("expected today 4 người - 6 slot in sumToday after swap, got:\n%s", sumToday)
 	}
-	if strings.Contains(sumToday, "THỨ BẢY") {
-		t.Errorf("did not expect Saturday in sumToday after swap, got:\n%s", sumToday)
+	if strings.Contains(sumToday, strings.ToUpper(tomorrowDay)) {
+		t.Errorf("did not expect tomorrow in sumToday after swap, got:\n%s", sumToday)
 	}
 
-	sumSat := mgr.GetSummaryWithArgs(context.Background(), "t7")
-	if !strings.Contains(sumSat, "THỨ BẢY") || !strings.Contains(sumSat, "tuan.phamminh2") {
-		t.Errorf("expected Saturday 3 people in sumSat after swap, got:\n%s", sumSat)
+	sumTomorrow := mgr.GetSummaryWithArgs(context.Background(), "ngay mai")
+	if !strings.Contains(sumTomorrow, strings.ToUpper(tomorrowDay)) || !strings.Contains(sumTomorrow, "tuan.phamminh2") {
+		t.Errorf("expected tomorrow 3 people in sumTomorrow after swap, got:\n%s", sumTomorrow)
 	}
-	if strings.Contains(sumSat, "Sân Minh Hải") {
-		t.Errorf("did not expect Friday's court in Saturday's summary, got:\n%s", sumSat)
+	if strings.Contains(sumTomorrow, "Sân Minh Hải") {
+		t.Errorf("did not expect today's court in tomorrow's summary, got:\n%s", sumTomorrow)
+	}
+}
+
+func TestGetSummaryWithArgs_ActiveInPastAndPreviousIsToday(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	mgr := NewManager(Config{
+		Enabled:   true,
+		ClanID:    "c1",
+		ChannelID: "ch1",
+		Timezone:  loc,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+	}, &mockSender{})
+
+	now := time.Now().In(loc)
+	yesterdayStr := now.AddDate(0, 0, -1).Format("02/01/2006")
+	todayStr := now.Format("02/01/2006")
+	todayDay := DayOfWeekVietnamese(now.Weekday())
+
+	// Active session is yesterday (past) after a swap, while PreviousMatch is today
+	mgr.state.MatchDate = yesterdayStr
+	mgr.state.MatchDay = "Thứ Sáu"
+	mgr.state.Confirmed = true
+	mgr.state.CourtBooked = "Sân Minh Hải"
+	mgr.state.GoingParticipants = map[string]Participant{
+		"u1": {UserID: "u1", Username: "dai.trinhduc", Slots: 2},
+	}
+
+	mgr.state.PreviousMatchDate = todayStr
+	mgr.state.PreviousMatchDay = todayDay
+	mgr.state.PreviousMatchParticipants = []Participant{
+		{UserID: "u2", Username: "don.nguyenthanh", Slots: 1},
+		{UserID: "u3", Username: "hau.duongphuc", Slots: 1},
+		{UserID: "u4", Username: "tuan.phamminh2", Slots: 1},
+	}
+
+	sum := mgr.GetSummary(context.Background())
+	if !strings.Contains(sum, todayStr) || !strings.Contains(sum, "tuan.phamminh2") {
+		t.Errorf("expected today's match (%s) in *summary when active is in the past, got:\n%s", todayStr, sum)
+	}
+	if strings.Contains(sum, yesterdayStr) || strings.Contains(sum, "Sân Minh Hải") {
+		t.Errorf("did not expect yesterday's match (%s) in *summary, got:\n%s", yesterdayStr, sum)
 	}
 }
 
