@@ -96,6 +96,7 @@ type MatchSession struct {
 	MatchDate         string                 `json:"match_date"` // DD/MM/YYYY
 	MatchTime         string                 `json:"match_time"`
 	Confirmed         bool                   `json:"confirmed"`
+	Canceled          bool                   `json:"canceled,omitempty"`
 	ConfirmedBy       string                 `json:"confirmed_by,omitempty"`
 	ConfirmedAt       *time.Time             `json:"confirmed_at,omitempty"`
 	CourtBooked       string                 `json:"court_booked,omitempty"`
@@ -533,8 +534,25 @@ func (m *Manager) sessionAbsenteesLocked(s *MatchSession) []string {
 	return absentees
 }
 
+func (m *Manager) removeMatchHistoryByDateLocked(matchDate string) {
+	if matchDate == "" || len(m.state.MatchHistory) == 0 {
+		return
+	}
+	filtered := m.state.MatchHistory[:0]
+	for _, h := range m.state.MatchHistory {
+		if h.MatchDate != matchDate {
+			filtered = append(filtered, h)
+		}
+	}
+	m.state.MatchHistory = filtered
+}
+
 func (m *Manager) syncMatchHistoryForSessionLocked(s *MatchSession, completedAt time.Time) {
 	if s == nil || s.MatchDate == "" {
+		return
+	}
+	if s.Canceled {
+		m.removeMatchHistoryByDateLocked(s.MatchDate)
 		return
 	}
 	attendees := m.sessionParticipantsLocked(s)
@@ -1528,6 +1546,7 @@ func (m *Manager) ConfirmMatch(ctx context.Context, userID, username, args strin
 	}
 
 	sess.Confirmed = true
+	sess.Canceled = false
 	sess.ConfirmedBy = dispUser
 	sess.ConfirmedAt = &now
 
@@ -1628,11 +1647,13 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string, args
 	var day, date string
 	if target != nil {
 		target.Confirmed = false
+		target.Canceled = true
 		target.ConfirmedBy = ""
 		target.ConfirmedAt = nil
 		target.CourtBooked = ""
 		day = target.MatchDay
 		date = target.MatchDate
+		m.removeMatchHistoryByDateLocked(date)
 		m.syncLegacyViewsLocked(target.MatchDate)
 	} else {
 		day = m.state.MatchDay
@@ -1641,6 +1662,7 @@ func (m *Manager) CancelMatch(ctx context.Context, userID, username string, args
 		m.state.ConfirmedBy = ""
 		m.state.ConfirmedAt = nil
 		m.state.CourtBooked = ""
+		m.removeMatchHistoryByDateLocked(date)
 	}
 	m.saveStateLocked()
 	m.mu.Unlock()
@@ -3323,36 +3345,44 @@ func (m *Manager) ArchiveCurrentMatch(now time.Time) {
 
 func parseTargetMonthYear(raw string, now time.Time) (month int, year int, label string, err error) {
 	raw = strings.TrimSpace(raw)
+	low := strings.ToLower(raw)
+	low = strings.TrimPrefix(low, "tháng ")
+	low = strings.TrimPrefix(low, "thang ")
+	raw = strings.TrimSpace(low)
 	if raw == "" {
 		return int(now.Month()), now.Year(), fmt.Sprintf("%02d/%04d", now.Month(), now.Year()), nil
 	}
-	if strings.Contains(raw, "/") {
-		parts := strings.Split(raw, "/")
+	norm := strings.ReplaceAll(raw, ".", "/")
+	if strings.Contains(norm, "/") {
+		parts := strings.Split(norm, "/")
 		if len(parts) == 2 {
-			m, err1 := strconv.Atoi(parts[0])
-			y, err2 := strconv.Atoi(parts[1])
-			if err1 == nil && err2 == nil && m >= 1 && m <= 12 {
-				if y < 100 {
-					y += 2000
-				}
+			m, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+			y, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if y < 100 {
+				y += 2000
+			}
+			if err1 == nil && err2 == nil && m >= 1 && m <= 12 && y >= 2000 && y <= 2100 {
 				return m, y, fmt.Sprintf("%02d/%04d", m, y), nil
 			}
 		}
 	} else if strings.Contains(raw, "-") {
 		parts := strings.Split(raw, "-")
 		if len(parts) == 2 {
-			if len(parts[0]) == 4 {
-				y, err1 := strconv.Atoi(parts[0])
-				m, err2 := strconv.Atoi(parts[1])
-				if err1 == nil && err2 == nil && m >= 1 && m <= 12 {
-					return m, y, fmt.Sprintf("%02d/%04d", m, y), nil
-				}
+			p0, p1 := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			var m, y int
+			var err1, err2 error
+			if len(p0) == 4 {
+				y, err1 = strconv.Atoi(p0)
+				m, err2 = strconv.Atoi(p1)
 			} else {
-				m, err1 := strconv.Atoi(parts[0])
-				y, err2 := strconv.Atoi(parts[1])
-				if err1 == nil && err2 == nil && m >= 1 && m <= 12 {
-					return m, y, fmt.Sprintf("%02d/%04d", m, y), nil
+				m, err1 = strconv.Atoi(p0)
+				y, err2 = strconv.Atoi(p1)
+				if err2 == nil && y < 100 {
+					y += 2000
 				}
+			}
+			if err1 == nil && err2 == nil && m >= 1 && m <= 12 && y >= 2000 && y <= 2100 {
+				return m, y, fmt.Sprintf("%02d/%04d", m, y), nil
 			}
 		}
 	} else {
@@ -3366,53 +3396,61 @@ func parseTargetMonthYear(raw string, now time.Time) (month int, year int, label
 
 // GetLeaderboardText generates the formatted leaderboard for the specified month/year.
 func (m *Manager) GetLeaderboardText(monthInput string, now time.Time) (string, error) {
+	if m.cfg.Timezone != nil {
+		now = now.In(m.cfg.Timezone)
+	}
 	month, year, label, err := parseTargetMonthYear(monthInput, now)
 	if err != nil {
 		return "", err
 	}
 
+	todayEnd := time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, 0, now.Location())
+
 	m.mu.Lock()
-	records := append([]MatchRecord(nil), m.state.MatchHistory...)
-	var currentAttendees []Participant
-	for _, p := range m.state.GoingParticipants {
-		currentAttendees = append(currentAttendees, p)
-	}
-	if len(currentAttendees) == 0 {
-		for uid, name := range m.state.ReactionsGoing {
-			currentAttendees = append(currentAttendees, Participant{UserID: uid, Username: name, Slots: 1})
+	m.ensureSessionsLocked()
+
+	recordByDate := make(map[string]MatchRecord)
+	for _, r := range m.state.MatchHistory {
+		if r.MatchDate == "" {
+			continue
 		}
+		recordByDate[r.MatchDate] = r
 	}
-	currentDate := m.state.MatchDate
-	currentDay := m.state.MatchDay
-	var currentAbsentees []string
-	for _, u := range m.state.ReactionsNotGoing {
-		currentAbsentees = append(currentAbsentees, u)
+
+	// Merge live sessions (on or before today) as authoritative source over archived records
+	for _, s := range m.state.Sessions {
+		if s == nil || s.MatchDate == "" {
+			continue
+		}
+		if s.Canceled {
+			delete(recordByDate, s.MatchDate)
+			continue
+		}
+		if t, ok := m.parseSessionDate(s.MatchDate); ok && t.After(todayEnd) {
+			continue
+		}
+		attendees := m.sessionParticipantsLocked(s)
+		absentees := m.sessionAbsenteesLocked(s)
+		if len(attendees) == 0 && len(absentees) == 0 {
+			continue
+		}
+		sid := s.SessionID
+		if sid == "" {
+			sid = "match-" + s.MatchDate
+		}
+		recordByDate[s.MatchDate] = MatchRecord{
+			SessionID:   sid,
+			MatchDay:    s.MatchDay,
+			MatchDate:   s.MatchDate,
+			Attendees:   attendees,
+			Absentees:   absentees,
+			CompletedAt: now,
+		}
 	}
 	m.mu.Unlock()
 
-	// If current session date matches target month and is not in records, include it
-	if currentDate != "" && (len(currentAttendees) > 0 || len(currentAbsentees) > 0) {
-		already := false
-		for _, r := range records {
-			if r.MatchDate == currentDate {
-				already = true
-				break
-			}
-		}
-		if !already {
-			records = append(records, MatchRecord{
-				SessionID:   "current",
-				MatchDay:    currentDay,
-				MatchDate:   currentDate,
-				Attendees:   currentAttendees,
-				Absentees:   currentAbsentees,
-				CompletedAt: now,
-			})
-		}
-	}
-
 	var monthMatches []MatchRecord
-	for _, r := range records {
+	for _, r := range recordByDate {
 		parts := strings.Split(r.MatchDate, "/")
 		if len(parts) == 3 {
 			mVal, _ := strconv.Atoi(parts[1])
@@ -3435,26 +3473,42 @@ func (m *Manager) GetLeaderboardText(monthInput string, now time.Time) (string, 
 	}
 
 	statsMap := make(map[string]*statsHolder)
-	getStats := func(uid, uname string) *statsHolder {
+	getStats := func(uid, uname string) (*statsHolder, string) {
 		disp := m.ResolveDisplayName(uid, uname)
+		if disp == "" {
+			disp = uname
+		}
 		key := strings.ToLower(disp)
 		if s, ok := statsMap[key]; ok {
-			return s
+			return s, key
 		}
 		s := &statsHolder{username: disp}
 		statsMap[key] = s
-		return s
+		return s, key
 	}
 
 	totalMatches := len(monthMatches)
 	for _, match := range monthMatches {
+		attendedKeys := make(map[string]bool)
+		absentKeys := make(map[string]bool)
 		for _, att := range match.Attendees {
-			s := getStats(att.UserID, att.Username)
-			s.matches++
-			s.slots += att.Slots
+			s, key := getStats(att.UserID, att.Username)
+			slots := att.Slots
+			if slots <= 0 {
+				slots = 1
+			}
+			if !attendedKeys[key] {
+				s.matches++
+				attendedKeys[key] = true
+			}
+			s.slots += slots
 		}
 		for _, abs := range match.Absentees {
-			s := getStats("", abs)
+			s, key := getStats("", abs)
+			if attendedKeys[key] || absentKeys[key] {
+				continue
+			}
+			absentKeys[key] = true
 			s.absentCount++
 		}
 	}
@@ -3491,55 +3545,65 @@ func (m *Manager) GetLeaderboardText(monthInput string, now time.Time) (string, 
 	sb.WriteString(fmt.Sprintf("🏆 **[BẢNG XẾP HẠNG CẦU LÔNG - THÁNG %s]** 🏸\n\n", label))
 	sb.WriteString(fmt.Sprintf("📅 Tổng số buổi đã tổ chức: **%d buổi**\n\n", totalMatches))
 
-	// Section 1: Top Chăm chỉ
+	// Section 1: Top Chăm chỉ (with competition ranking for ties)
 	sb.WriteString("🌟 **BẢNG VÀNG CHĂM CHỈ (CHIẾN THẦN QUẬT CẦU):**\n")
 	if len(goingList) == 0 {
 		sb.WriteString("• Chưa có ai tham gia buổi nào trong tháng.\n")
 	} else {
+		rank := 0
 		for idx, s := range goingList {
+			if idx == 0 || s.matches != goingList[idx-1].matches || s.slots != goingList[idx-1].slots {
+				rank = idx + 1
+			}
+			if idx >= 10 && rank > 3 {
+				break
+			}
 			rate := (float64(s.matches) / float64(totalMatches)) * 100.0
 			slotInfo := fmt.Sprintf("%d slot", s.slots)
 			rateInfo := fmt.Sprintf("%.0f%%", rate)
 
-			switch idx {
-			case 0:
+			switch rank {
+			case 1:
 				sb.WriteString(fmt.Sprintf("1. 👑 **@%s**: %d/%d buổi (%s • %s) - *👑 Chiến thần quật cầu*\n",
 					s.username, s.matches, totalMatches, rateInfo, slotInfo))
-			case 1:
+			case 2:
 				sb.WriteString(fmt.Sprintf("2. 🥈 **@%s**: %d/%d buổi (%s • %s)\n",
 					s.username, s.matches, totalMatches, rateInfo, slotInfo))
-			case 2:
+			case 3:
 				sb.WriteString(fmt.Sprintf("3. 🥉 **@%s**: %d/%d buổi (%s • %s)\n",
 					s.username, s.matches, totalMatches, rateInfo, slotInfo))
 			default:
-				if idx < 10 {
-					sb.WriteString(fmt.Sprintf("• **@%s**: %d/%d buổi (%s • %s)\n",
-						s.username, s.matches, totalMatches, rateInfo, slotInfo))
-				}
+				sb.WriteString(fmt.Sprintf("• **@%s**: %d/%d buổi (%s • %s)\n",
+					s.username, s.matches, totalMatches, rateInfo, slotInfo))
 			}
 		}
 	}
 
 	sb.WriteString("\n")
 
-	// Section 2: Top Chúa sủi
+	// Section 2: Top Chúa sủi (with competition ranking for ties)
 	sb.WriteString("🍗 **BẢNG PHONG THẦN \"CHÚA SỦI\" CỦA THÁNG:**\n")
 	if len(absentList) == 0 {
 		sb.WriteString("🎉 *Tháng này không ai xin off buổi nào! Tinh thần thể thao của anh em quá tuyệt vời!* 🔥\n")
 	} else {
+		rank := 0
 		for idx, s := range absentList {
-			switch idx {
-			case 0:
+			if idx == 0 || s.absentCount != absentList[idx-1].absentCount {
+				rank = idx + 1
+			}
+			if idx >= 5 && rank > 2 {
+				break
+			}
+			switch rank {
+			case 1:
 				sb.WriteString(fmt.Sprintf("1. 🍗 **@%s**: **%d lần** báo bận/off - *🍗 Chúa sủi của tháng*\n",
 					s.username, s.absentCount))
-			case 1:
+			case 2:
 				sb.WriteString(fmt.Sprintf("2. 🦥 **@%s**: **%d lần** báo bận/off\n",
 					s.username, s.absentCount))
 			default:
-				if idx < 5 {
-					sb.WriteString(fmt.Sprintf("• **@%s**: %d lần báo bận/off\n",
-						s.username, s.absentCount))
-				}
+				sb.WriteString(fmt.Sprintf("• **@%s**: %d lần báo bận/off\n",
+					s.username, s.absentCount))
 			}
 		}
 	}

@@ -657,9 +657,7 @@ func (b *Bot) handleMessage(m *mezon.ChannelMessage) {
 		b.handlePaidCommand(m, text)
 	case cmd == "*unpaid" || strings.HasPrefix(cmd, "*unpaid ") || cmd == "!unpaid" || strings.HasPrefix(cmd, "!unpaid ") || cmd == "/unpaid" || strings.HasPrefix(cmd, "/unpaid "):
 		b.handleUnpaidCommand(m, text)
-	case cmd == "*bxh" || strings.HasPrefix(cmd, "*bxh ") || cmd == "!bxh" || strings.HasPrefix(cmd, "!bxh ") || cmd == "/bxh" || strings.HasPrefix(cmd, "/bxh ") ||
-		cmd == "*stats" || strings.HasPrefix(cmd, "*stats ") || cmd == "!stats" || strings.HasPrefix(cmd, "!stats ") ||
-		cmd == "*top" || strings.HasPrefix(cmd, "*top "):
+	case matchesCmd(cmd, "*bxh", "!bxh", "/bxh", "*stats", "!stats", "/stats", "*top", "!top", "/top"):
 		b.handleBXHCommand(m, text)
 	case cmd == "*register qr" || strings.HasPrefix(cmd, "*register qr ") || cmd == "!register qr" || strings.HasPrefix(cmd, "!register qr ") || cmd == "/register qr" || strings.HasPrefix(cmd, "/register qr "):
 		b.handleRegisterQRCommand(m, text)
@@ -1619,6 +1617,7 @@ func (b *Bot) handleUnpaidCommand(m *mezon.ChannelMessage, rawText string) {
 func (b *Bot) handleBXHCommand(m *mezon.ChannelMessage, rawText string) {
 	b.mu.RLock()
 	sportMgr := b.sportMgr
+	tz := b.cfg.Timezone
 	b.mu.RUnlock()
 
 	if sportMgr == nil {
@@ -1626,13 +1625,13 @@ func (b *Bot) handleBXHCommand(m *mezon.ChannelMessage, rawText string) {
 		return
 	}
 
-	parts := strings.Fields(rawText)
-	monthInput := ""
-	if len(parts) >= 2 {
-		monthInput = parts[1]
+	monthInput := stripCmdPrefix(rawText, "*bxh", "!bxh", "/bxh", "*stats", "!stats", "/stats", "*top", "!top", "/top")
+	now := time.Now()
+	if tz != nil {
+		now = now.In(tz)
 	}
 
-	report, err := sportMgr.GetLeaderboardText(monthInput, time.Now())
+	report, err := sportMgr.GetLeaderboardText(monthInput, now)
 	if err != nil {
 		_ = b.reply(m, fmt.Sprintf("⚠️ %v", err))
 		return

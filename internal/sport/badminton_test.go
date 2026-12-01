@@ -1829,4 +1829,84 @@ func TestSessions_LegacyMigrationAndMultiSessionIndependence(t *testing.T) {
 	}
 }
 
+func TestLeaderboard_SessionsMergeCancelExclusionAndTies(t *testing.T) {
+	loc := time.FixedZone("ICT", 7*3600)
+	now := time.Date(2026, 11, 28, 20, 0, 0, 0, loc) // Saturday 28/11/2026
+	sender := &mockSender{}
+	mgr := NewManager(Config{
+		Enabled:      true,
+		ChannelID:    "sport-chan",
+		AdminUserIDs: []string{"admin1"},
+		Timezone:     loc,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
+	}, sender)
+
+	mgr.mu.Lock()
+	mgr.state.MatchHistory = []MatchRecord{
+		{
+			SessionID: "match-23/11/2026",
+			MatchDay:  "Thứ Hai",
+			MatchDate: "23/11/2026",
+			Attendees: []Participant{
+				{UserID: "u1", Username: "anh.le", Slots: 1},
+				{UserID: "u2", Username: "binh.tran", Slots: 1},
+			},
+			Absentees: []string{"chinh.nguyenduc"},
+		},
+	}
+	mgr.state.Sessions = map[string]*MatchSession{
+		// Live past session not yet in MatchHistory (e.g. yesterday Friday)
+		"27/11/2026": {
+			SessionID: "match-27/11/2026",
+			MatchDay:  "Thứ Sáu",
+			MatchDate: "27/11/2026",
+			Confirmed: true,
+			GoingParticipants: map[string]Participant{
+				"u1": {UserID: "u1", Username: "anh.le", Slots: 1},
+				"u2": {UserID: "u2", Username: "binh.tran", Slots: 1},
+			},
+			ReactionsNotGoing: map[string]string{"u4": "don.nguyenthanh"},
+		},
+		// Canceled session on 25/11: must NOT be counted
+		"25/11/2026": {
+			SessionID: "match-25/11/2026",
+			MatchDay:  "Thứ Tư",
+			MatchDate: "25/11/2026",
+			Canceled:  true,
+			GoingParticipants: map[string]Participant{
+				"u9": {UserID: "u9", Username: "canceled.user", Slots: 1},
+			},
+		},
+		// Future session on 30/11 when now is 28/11: must NOT be counted yet
+		"30/11/2026": {
+			SessionID: "match-30/11/2026",
+			MatchDay:  "Thứ Hai",
+			MatchDate: "30/11/2026",
+			GoingParticipants: map[string]Participant{
+				"u9": {UserID: "u9", Username: "future.user", Slots: 1},
+			},
+		},
+	}
+	mgr.mu.Unlock()
+
+	txt, err := mgr.GetLeaderboardText("tháng 11", now)
+	if err != nil {
+		t.Fatalf("GetLeaderboardText error: %v", err)
+	}
+	if !strings.Contains(txt, "Tổng số buổi đã tổ chức: **2 buổi**") {
+		t.Errorf("expected 2 matches (23/11 + 27/11, excluding canceled & future), got:\n%s", txt)
+	}
+	if strings.Contains(txt, "canceled.user") || strings.Contains(txt, "future.user") {
+		t.Errorf("did not expect canceled/future users in leaderboard, got:\n%s", txt)
+	}
+	// anh.le and binh.tran tie at 2/2 buổi (2 slot) -> BOTH get co-champion #1!
+	if !strings.Contains(txt, "1. 👑 **@anh.le**: 2/2 buổi (100% • 2 slot)") || !strings.Contains(txt, "1. 👑 **@binh.tran**: 2/2 buổi (100% • 2 slot)") {
+		t.Errorf("expected co-champion #1 for both tied users, got:\n%s", txt)
+	}
+	// chinh.nguyenduc and don.nguyenthanh tie at 1 lần -> BOTH get rank #1 Chúa sủi
+	if !strings.Contains(txt, "1. 🍗 **@chinh.nguyenduc**: **1 lần**") || !strings.Contains(txt, "1. 🍗 **@don.nguyenthanh**: **1 lần**") {
+		t.Errorf("expected tied #1 Chúa sủi for both absent users, got:\n%s", txt)
+	}
+}
+
 

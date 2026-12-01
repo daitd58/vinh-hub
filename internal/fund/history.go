@@ -361,10 +361,13 @@ func GenerateMonthlyRanking(txs []TxRecord, fundWallet string, wMap *UserWalletM
 		sortedSpenders = append(sortedSpenders, s)
 	}
 	sort.Slice(sortedSpenders, func(i, j int) bool {
-		if sortedSpenders[i].TotalVND == sortedSpenders[j].TotalVND {
+		if sortedSpenders[i].TotalVND != sortedSpenders[j].TotalVND {
+			return sortedSpenders[i].TotalVND > sortedSpenders[j].TotalVND
+		}
+		if sortedSpenders[i].Count != sortedSpenders[j].Count {
 			return sortedSpenders[i].Count > sortedSpenders[j].Count
 		}
-		return sortedSpenders[i].TotalVND > sortedSpenders[j].TotalVND
+		return strings.ToLower(sortedSpenders[i].Username) < strings.ToLower(sortedSpenders[j].Username)
 	})
 
 	var sb strings.Builder
