@@ -150,6 +150,36 @@ func (b *Bot) Close() {
 	}
 }
 
+// prepareChannel ensures a clan is attached to ch (so WriteChatMessage sends a valid ClanID)
+// and joins the channel over the websocket. Returns the resolved clanID.
+func (b *Bot) prepareChannel(ch *mezon.TextChannel, preferredClanID string) string {
+	clanID := ""
+	if ch.Clan != nil && ch.Clan.ID != "" && ch.Clan.ID != "0" {
+		clanID = ch.Clan.ID
+	}
+	if clanID == "" {
+		if preferredClanID != "" && preferredClanID != "0" {
+			clanID = preferredClanID
+		} else if b.cfg.SportClanID != "" {
+			clanID = b.cfg.SportClanID
+		}
+	}
+	if clanID == "" {
+		clanID = "0"
+	}
+
+	if clanID != "0" && (ch.Clan == nil || ch.Clan.ID == "" || ch.Clan.ID == "0") {
+		if clan, ok := b.client.Clans.Get(clanID); ok && clan != nil {
+			ch.Clan = clan
+		} else {
+			ch.Clan = &mezon.Clan{ID: clanID}
+		}
+	}
+
+	_, _ = b.client.Socket().JoinChat(clanID, ch.ID, ch.ChannelType, !ch.IsPrivate)
+	return clanID
+}
+
 // ensureJoined joins target channel and thread so messages and events can flow.
 func (b *Bot) ensureJoined() {
 	b.mu.RLock()
@@ -159,22 +189,14 @@ func (b *Bot) ensureJoined() {
 
 	if thID != "" {
 		if ch, err := b.client.Channels.Fetch(thID); err == nil && ch != nil {
-			clanID := "0"
-			if ch.Clan != nil {
-				clanID = ch.Clan.ID
-			}
-			_, _ = b.client.Socket().JoinChat(clanID, ch.ID, ch.ChannelType, !ch.IsPrivate)
+			b.prepareChannel(ch, "")
 			b.logger().Info("joined configured thread", "thread_id", thID)
 		}
 	}
 
 	if chanID != "" {
 		if ch, err := b.client.Channels.Fetch(chanID); err == nil && ch != nil {
-			clanID := "0"
-			if ch.Clan != nil {
-				clanID = ch.Clan.ID
-			}
-			_, _ = b.client.Socket().JoinChat(clanID, ch.ID, ch.ChannelType, !ch.IsPrivate)
+			b.prepareChannel(ch, "")
 			b.logger().Info("joined configured channel", "channel_id", chanID)
 		}
 	}
@@ -182,11 +204,7 @@ func (b *Bot) ensureJoined() {
 	sportChanID := b.cfg.SportChannelID
 	if sportChanID != "" && sportChanID != chanID && sportChanID != thID {
 		if ch, err := b.client.Channels.Fetch(sportChanID); err == nil && ch != nil {
-			clanID := "0"
-			if ch.Clan != nil {
-				clanID = ch.Clan.ID
-			}
-			_, _ = b.client.Socket().JoinChat(clanID, ch.ID, ch.ChannelType, !ch.IsPrivate)
+			b.prepareChannel(ch, "")
 			b.logger().Info("joined configured sport channel", "sport_channel_id", sportChanID)
 		}
 	}
@@ -222,22 +240,7 @@ func (b *Bot) SendToChannel(ctx context.Context, channelID string, text string, 
 		return "", fmt.Errorf("fetch channel %s: %w", channelID, err)
 	}
 
-	clanID := b.cfg.SportClanID
-	if clanID == "" && ch.Clan != nil {
-		clanID = ch.Clan.ID
-	}
-	if clanID == "" {
-		clanID = "0"
-	}
-
-	// Ensure clan is attached to channel so WriteChatMessage sends the proper ClanId for role mentions
-	if clanID != "0" && (ch.Clan == nil || ch.Clan.ID == "" || ch.Clan.ID == "0") {
-		if clan, ok := b.client.Clans.Get(clanID); ok && clan != nil {
-			ch.Clan = clan
-		}
-	}
-
-	_, _ = b.client.Socket().JoinChat(clanID, ch.ID, ch.ChannelType, !ch.IsPrivate)
+	b.prepareChannel(ch, b.cfg.SportClanID)
 
 	cleanText, mk := ParseMarkdownSpans(text)
 
@@ -486,42 +489,64 @@ func (b *Bot) SendToThread(ctx context.Context, channelID, threadID, text string
 	b.mu.RUnlock()
 
 	content := mezon.Text(text)
+	var lastErr error
 
 	// Case 1: Thread ID is provided directly.
 	if threadID != "" {
 		// Attempt to fetch thread as a channel
 		threadChan, err := b.client.Channels.Fetch(threadID)
-		if err == nil && threadChan != nil {
-			clanID := "0"
-			if threadChan.Clan != nil {
-				clanID = threadChan.Clan.ID
+		if err != nil {
+			lastErr = fmt.Errorf("fetch thread %s: %w", threadID, err)
+		} else if threadChan != nil {
+			b.prepareChannel(threadChan, "")
+			if channelID == "" && threadChan.ParentID != "" && threadChan.ParentID != "0" {
+				channelID = threadChan.ParentID
 			}
-			_, _ = b.client.Socket().JoinChat(clanID, threadChan.ID, threadChan.ChannelType, !threadChan.IsPrivate)
 
-			_, sendErr := threadChan.Send(content, &mezon.SendOptions{TopicID: threadID})
-			if sendErr == nil {
-				return nil
+			// A ChannelTypeThread channel owns its own ChannelID and should be sent to without TopicID first;
+			// retry with TopicID only if direct send fails (or vice versa for non-thread topic targets).
+			firstOpts := &mezon.SendOptions{TopicID: threadID}
+			secondOpts := (*mezon.SendOptions)(nil)
+			if threadChan.ChannelType == int(mezon.ChannelTypeThread) {
+				firstOpts, secondOpts = nil, &mezon.SendOptions{TopicID: threadID}
 			}
+
+			if _, sendErr := threadChan.Send(content, firstOpts); sendErr == nil {
+				return nil
+			} else {
+				lastErr = sendErr
+			}
+			if _, sendErr := threadChan.Send(content, secondOpts); sendErr == nil {
+				return nil
+			} else {
+				lastErr = sendErr
+			}
+
 			b.logger().Warn("sending directly to thread channel failed; trying via parent channel",
-				"thread_id", threadID, "err", sendErr)
+				"thread_id", threadID, "parent_channel_id", channelID, "err", lastErr)
 		}
 
 		// If fetching or sending to thread directly failed, try sending via parent channel
-		if channelID != "" {
-			parentChan, err := b.client.Channels.Fetch(channelID)
-			if err == nil && parentChan != nil {
-				clanID := "0"
-				if parentChan.Clan != nil {
-					clanID = parentChan.Clan.ID
+		if channelID != "" && channelID != threadID {
+			parentChan, parentFetchErr := b.client.Channels.Fetch(channelID)
+			if parentFetchErr != nil {
+				if lastErr != nil {
+					return fmt.Errorf("send to thread %s (%v) and fetch parent %s (%w)", threadID, lastErr, channelID, parentFetchErr)
 				}
-				_, _ = b.client.Socket().JoinChat(clanID, parentChan.ID, parentChan.ChannelType, !parentChan.IsPrivate)
-
-				_, sendErr := parentChan.Send(content, &mezon.SendOptions{TopicID: threadID})
-				if sendErr == nil {
-					return nil
-				}
-				return fmt.Errorf("send to parent channel %s with topic %s: %w", channelID, threadID, sendErr)
+				return fmt.Errorf("fetch parent channel %s: %w", channelID, parentFetchErr)
 			}
+			if parentChan != nil {
+				b.prepareChannel(parentChan, "")
+				if _, sendErr := parentChan.Send(content, &mezon.SendOptions{TopicID: threadID}); sendErr == nil {
+					return nil
+				} else {
+					return fmt.Errorf("send to parent channel %s with topic %s: %w", channelID, threadID, sendErr)
+				}
+			}
+		}
+
+		if lastErr != nil {
+			return fmt.Errorf("send to thread %s: %w", threadID, lastErr)
 		}
 	}
 
@@ -553,11 +578,7 @@ func (b *Bot) SendToThread(ctx context.Context, channelID, threadID, text string
 		if err != nil {
 			return fmt.Errorf("fetch channel %s: %w", channelID, err)
 		}
-		clanID := "0"
-		if ch.Clan != nil {
-			clanID = ch.Clan.ID
-		}
-		_, _ = b.client.Socket().JoinChat(clanID, ch.ID, ch.ChannelType, !ch.IsPrivate)
+		b.prepareChannel(ch, "")
 
 		if _, err := ch.Send(content, nil); err != nil {
 			return fmt.Errorf("send to channel %s: %w", channelID, err)
